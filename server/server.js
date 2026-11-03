@@ -7957,6 +7957,11 @@ app.use('/api', (req, res) => {
   res.status(404).json({ error: 'API endpoint not found' });
 });
 
+// Health check endpoint (for Docker healthcheck) - MUST be before catch-all
+app.get('/health', (req, res) => {
+  res.json({ ok: true, timestamp: new Date().toISOString() });
+});
+
 // ============ Serve SPA ============
 
 app.get('*', (req, res) => {

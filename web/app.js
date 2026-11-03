@@ -5273,7 +5273,7 @@
         });
 
         Theme.init();
-                if (!import.meta.env.PROD) {
+                if (!import.meta.env?.PROD) {
                     AdminUI.init();
                 }
                 initEventHandlers();

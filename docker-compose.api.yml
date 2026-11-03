@@ -1,0 +1,49 @@
+services:
+  japanesepractice-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: japanesepractice-api
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8035:8035"
+    env_file:
+      - .env.production
+    depends_on:
+      japanesepractice-db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8035/health').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - jp_net
+
+  japanesepractice-db:
+    image: pgvector/pgvector:pg16
+    container_name: japanesepractice-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: japanesepractice
+      POSTGRES_USER: japanesepractice_user
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    ports:
+      - "127.0.0.1:25433:5432"
+    volumes:
+      - japanesepractice_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U japanesepractice_user -d japanesepractice"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - jp_net
+
+volumes:
+  japanesepractice_db_data:
+
+networks:
+  jp_net:
+    driver: bridge

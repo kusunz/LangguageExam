@@ -63,51 +63,45 @@ async function query(text, params = []) {
 let initPromise = null;
 
 async function ensureCriticalSchema() {
-  try { await query("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS plan_key TEXT NOT NULL DEFAULT 'free'"); } catch (e) { console.log('col err', e.message); }
-  await query(`
-    CREATE TABLE IF NOT EXISTS user_mondai_history (
-      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-      user_id TEXT NOT NULL,
-      mondai_hash TEXT NOT NULL REFERENCES mondai_bank(hash) ON DELETE CASCADE,
-      first_served_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-      last_served_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-      serve_count INTEGER DEFAULT 1,
-      last_instance_key TEXT,
-      UNIQUE(user_id, mondai_hash)
-    )
-  `);
+  try { await query("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS plan_key TEXT NOT NULL DEFAULT 'free'"); } catch (e) { }
+  try {
+    await query(`
+      CREATE TABLE IF NOT EXISTS user_mondai_history (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id TEXT NOT NULL,
+        mondai_hash TEXT NOT NULL,
+        first_served_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+        last_served_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+        serve_count INTEGER DEFAULT 1,
+        last_instance_key TEXT,
+        UNIQUE(user_id, mondai_hash)
+      )
+    `);
+    await query(`
+      CREATE INDEX IF NOT EXISTS idx_user_mondai_history_user
+      ON user_mondai_history(user_id, last_served_at)
+    `);
+    await query(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_user_mondai_history_unique
+      ON user_mondai_history(user_id, mondai_hash)
+    `);
+  } catch (e) { }
 
-  await query(`
-    ALTER TABLE user_mondai_history
-      ADD COLUMN IF NOT EXISTS first_served_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-      ADD COLUMN IF NOT EXISTS last_served_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-      ADD COLUMN IF NOT EXISTS serve_count INTEGER DEFAULT 1,
-      ADD COLUMN IF NOT EXISTS last_instance_key TEXT
-  `);
-
-  await query(`
-    CREATE INDEX IF NOT EXISTS idx_user_mondai_history_user
-    ON user_mondai_history(user_id, last_served_at)
-  `);
-
-  await query(`
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_user_mondai_history_unique
-    ON user_mondai_history(user_id, mondai_hash)
-  `);
-
-  await query(`
-    CREATE TABLE IF NOT EXISTS user_credit_usage (
-      user_id TEXT NOT NULL,
-      date DATE NOT NULL DEFAULT CURRENT_DATE,
-      credits_used INTEGER DEFAULT 0,
-      credits_total INTEGER NOT NULL,
-      plan_key TEXT NOT NULL DEFAULT 'free',
-      PRIMARY KEY (user_id, date)
-    )
-  `);
-  await query(
-    'CREATE INDEX IF NOT EXISTS idx_user_credit_usage_date ON user_credit_usage(user_id, date DESC)'
-  );
+  try {
+    await query(`
+      CREATE TABLE IF NOT EXISTS user_credit_usage (
+        user_id TEXT NOT NULL,
+        date DATE NOT NULL DEFAULT CURRENT_DATE,
+        credits_used INTEGER DEFAULT 0,
+        credits_total INTEGER NOT NULL,
+        plan_key TEXT NOT NULL DEFAULT 'free',
+        PRIMARY KEY (user_id, date)
+      )
+    `);
+    await query(
+      'CREATE INDEX IF NOT EXISTS idx_user_credit_usage_date ON user_credit_usage(user_id, date DESC)'
+    );
+  } catch (e) { }
 }
 
 async function initDb() {
