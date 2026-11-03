@@ -93,6 +93,7 @@ class NineRouterProvider {
       // Add endpoint info to error for debugging
       error.endpoint = this.usePublic ? 'public' : 'local';
       error.baseUrl = this.baseUrl;
+      error.retryable = true;
       throw error;
     }
   }
@@ -144,6 +145,8 @@ class NineRouterProvider {
         const combinedError = new Error(
           `9Router both endpoints failed. Local: ${localError.message}. Public: ${publicError.message}`
         );
+        combinedError.status = localError.status || publicError.status || 503;
+        combinedError.retryable = true;
         combinedError.localError = localError;
         combinedError.publicError = publicError;
         throw combinedError;

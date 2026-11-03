@@ -567,8 +567,22 @@ RULES:
 function isRetryableFailure(error) {
   if (!error) return false;
   if (error.retryable) return true;
-  if (error.status === 402 || error.status === 429) return true;
+  if (error.status === 401 || error.status === 402 || error.status === 403 || error.status === 404 || error.status === 429) return true;
   if (typeof error.status === "number" && error.status >= 500) return true;
+  const msg = String(error.message || "").toLowerCase();
+  if (
+    msg.includes("9router") ||
+    msg.includes("timeout") ||
+    msg.includes("fetch failed") ||
+    msg.includes("network") ||
+    msg.includes("rate limit") ||
+    msg.includes("quota") ||
+    msg.includes("temporarily unavailable") ||
+    msg.includes("unexpected token") ||
+    msg.includes("model")
+  ) {
+    return true;
+  }
   return false;
 }
 
