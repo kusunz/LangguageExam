@@ -25,7 +25,7 @@ try {
       ssl: process.env.DB_SSL === 'false' ? undefined : { rejectUnauthorized: false },
       connectionTimeoutMillis: 30000,
       idleTimeoutMillis: 30000,
-      max: 10
+      max: Number.parseInt(process.env.DB_POOL_MAX || '10', 10)
     });
     driverType = 'pg';
     console.log('[DB] Driver: pg Pool');
@@ -63,36 +63,46 @@ async function query(text, params = []) {
 let initPromise = null;
 
 async function ensureCriticalSchema() {
-  await query(`
-    CREATE TABLE IF NOT EXISTS user_mondai_history (
-      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-      user_id TEXT NOT NULL,
-      mondai_hash TEXT NOT NULL REFERENCES mondai_bank(hash) ON DELETE CASCADE,
-      first_served_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-      last_served_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-      serve_count INTEGER DEFAULT 1,
-      last_instance_key TEXT,
-      UNIQUE(user_id, mondai_hash)
-    )
-  `);
+  try { await query("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS plan_key TEXT NOT NULL DEFAULT 'free'"); } catch (e) { }
+  try { await query("CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token)"); } catch (e) { }
+  try {
+    await query(`
+      CREATE TABLE IF NOT EXISTS user_mondai_history (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id TEXT NOT NULL,
+        mondai_hash TEXT NOT NULL,
+        first_served_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+        last_served_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+        serve_count INTEGER DEFAULT 1,
+        last_instance_key TEXT,
+        UNIQUE(user_id, mondai_hash)
+      )
+    `);
+    await query(`
+      CREATE INDEX IF NOT EXISTS idx_user_mondai_history_user
+      ON user_mondai_history(user_id, last_served_at)
+    `);
+    await query(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_user_mondai_history_unique
+      ON user_mondai_history(user_id, mondai_hash)
+    `);
+  } catch (e) { }
 
-  await query(`
-    ALTER TABLE user_mondai_history
-      ADD COLUMN IF NOT EXISTS first_served_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-      ADD COLUMN IF NOT EXISTS last_served_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-      ADD COLUMN IF NOT EXISTS serve_count INTEGER DEFAULT 1,
-      ADD COLUMN IF NOT EXISTS last_instance_key TEXT
-  `);
-
-  await query(`
-    CREATE INDEX IF NOT EXISTS idx_user_mondai_history_user
-    ON user_mondai_history(user_id, last_served_at)
-  `);
-
-  await query(`
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_user_mondai_history_unique
-    ON user_mondai_history(user_id, mondai_hash)
-  `);
+  try {
+    await query(`
+      CREATE TABLE IF NOT EXISTS user_credit_usage (
+        user_id TEXT NOT NULL,
+        date DATE NOT NULL DEFAULT CURRENT_DATE,
+        credits_used INTEGER DEFAULT 0,
+        credits_total INTEGER NOT NULL,
+        plan_key TEXT NOT NULL DEFAULT 'free',
+        PRIMARY KEY (user_id, date)
+      )
+    `);
+    await query(
+      'CREATE INDEX IF NOT EXISTS idx_user_credit_usage_date ON user_credit_usage(user_id, date DESC)'
+    );
+  } catch (e) { }
 }
 
 async function initDb() {
@@ -140,11 +150,14 @@ async function initDb() {
           id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
           user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
           token TEXT NOT NULL,
+          plan_key TEXT NOT NULL DEFAULT 'free',
           created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
           expires_at TIMESTAMPTZ NOT NULL
         )`,
         `CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)`,
+        `CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token)`,
         `CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)`,
+        `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS plan_key TEXT NOT NULL DEFAULT 'free'`,
 
         // Exam results table
         `CREATE TABLE IF NOT EXISTS exam_results (
@@ -274,7 +287,7 @@ async function initDb() {
           delivery_state JSONB,
           answer_keys JSONB,
           created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-          expires_at TIMESTAMPTZ DEFAULT (CURRENT_TIMESTAMP + INTERVAL '3 days'),
+          expires_at TIMESTAMPTZ DEFAULT (CURRENT_TIMESTAMP + INTERVAL '30 days'),
           UNIQUE(user_id, exam_id, level, mode, set_no)
         )`,
         `CREATE INDEX IF NOT EXISTS idx_instances_user ON exam_instances_cache(user_id)`,
@@ -443,6 +456,7 @@ async function initDb() {
             ALTER TABLE exam_instances_cache ADD COLUMN IF NOT EXISTS answer_keys JSONB;
             ALTER TABLE exam_instances_cache ADD COLUMN IF NOT EXISTS plan TEXT;
             ALTER TABLE exam_instances_cache ADD COLUMN IF NOT EXISTS seed TEXT;
+            ALTER TABLE exam_instances_cache ALTER COLUMN expires_at SET DEFAULT (CURRENT_TIMESTAMP + INTERVAL '30 days');
             CREATE INDEX IF NOT EXISTS idx_instances_lookup ON exam_instances_cache(user_id, exam_id, level, mode, set_no);
             CREATE INDEX IF NOT EXISTS idx_instances_resume ON exam_instances_cache(user_id, exam_id, level, mode, created_at DESC);
           EXCEPTION WHEN others THEN NULL; END;
@@ -533,6 +547,11 @@ async function initDb() {
       return false;
     }
   })();
+
+  // Do not cache a failed DB init forever; allow later retries on transient failures.
+  initPromise.then((ok) => {
+    if (!ok && (pool || sql)) initPromise = null;
+  });
 
   return initPromise;
 }

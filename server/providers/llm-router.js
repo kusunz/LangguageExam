@@ -1,14 +1,38 @@
-const { callOpenRouter } = require('./openrouter');
-const {
-  DEFAULT_GEMINI_MODEL_FALLBACK,
-  DEFAULT_GEMINI_MODEL_FALLBACK_COMPAT,
-  callGeminiText,
-  getGeminiTextKeyStages
-} = require('./gemini');
+// OpenRouter daily budget guard (protects accounts with a per-day request cap)
+const OPENROUTER_DAILY_MAX = Number.parseInt(
+  process.env.OPENROUTER_DAILY_MAX || '1000',
+  10
+);
+let openRouterDailyUsed = 0;
+let openRouterDailyWindowStart = Date.now();
+
+function isOpenRouterDailyBudgetExhausted() {
+  const now = Date.now();
+  if (now - openRouterDailyWindowStart >= 24 * 60 * 60 * 1000) {
+    openRouterDailyWindowStart = now;
+    openRouterDailyUsed = 0;
+  }
+  return openRouterDailyUsed >= OPENROUTER_DAILY_MAX;
+}
+
+function markOpenRouterCall() {
+  const now = Date.now();
+  if (now - openRouterDailyWindowStart >= 24 * 60 * 60 * 1000) {
+    openRouterDailyWindowStart = now;
+    openRouterDailyUsed = 0;
+  }
+  openRouterDailyUsed += 1;
+  return openRouterDailyUsed;
+}
+
+const { getGeminiTextKeyStages } = require("./gemini");
+const { callLLMWithFallback } = require("./fallback-chain");
+const { getRoleConfig } = require("./prompt-roles");
+const { parsePositiveInt } = require("./provider-utils");
 
 const TEMPORARY_UNAVAILABLE_PAYLOAD = {
-  error: 'llm_temporarily_unavailable',
-  message: 'Generation service temporarily unavailable. Please try again later.',
+  error: "llm_temporarily_unavailable",
+  message: "Generation service temporarily unavailable. Please try again later.",
   retryable: true
 };
 const stageCooldownState = new Map();
@@ -19,15 +43,11 @@ const MISSING_ENDPOINT_STAGE_COOLDOWN_MS = parsePositiveInt(
   6 * 60 * 60 * 1000
 );
 
-function parsePositiveInt(value, fallback) {
-  const parsed = Number.parseInt(String(value ?? ''), 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-}
 
 function logRouter(message, data = null) {
   const stamp = new Date().toISOString();
   try {
-    console.log(`[${stamp}] [LLM_ROUTER] ${message}${data ? ' ' + JSON.stringify(data) : ''}`);
+    console.log(`[${stamp}] [LLM_ROUTER] ${message}${data ? " " + JSON.stringify(data) : ""}`);
   } catch (error) {
     console.log(`[${stamp}] [LLM_ROUTER] ${message}`);
   }
@@ -59,11 +79,11 @@ function getTemporaryUnavailablePayload(error) {
 
 function getStageCacheKey(stage) {
   return [
-    stage?.provider || 'unknown',
-    stage?.name || 'unnamed',
-    stage?.model || 'default',
-    stage?.apiKey ? String(stage.apiKey).slice(-8) : ''
-  ].join('|');
+    stage?.provider || "unknown",
+    stage?.name || "unnamed",
+    stage?.model || "default",
+    stage?.apiKey ? String(stage.apiKey).slice(-8) : ""
+  ].join("|");
 }
 
 function getStageCooldownEntry(stage) {
@@ -82,7 +102,7 @@ function clearStageCooldown(stage) {
 }
 
 function parseRetryDelayMs(message) {
-  const text = String(message || '');
+  const text = String(message || "");
   let bestMs = 0;
   const patterns = [
     /please retry in\s+([0-9.]+)s/gi,
@@ -102,12 +122,25 @@ function parseRetryDelayMs(message) {
   return bestMs || null;
 }
 
+function isCompatModel(stage) {
+  return stage?.name?.includes("-compat") === true;
+}
+
 function getStageCooldownMs(stage, error) {
   if (!error) return null;
 
-  const message = String(error.message || '');
+  const message = String(error.message || "");
+
+  // Skip compat models entirely on 503 (model overloaded)
   if (
-    stage?.provider === 'openrouter' &&
+    error.status === 503 &&
+    isCompatModel(stage)
+  ) {
+    return MISSING_ENDPOINT_STAGE_COOLDOWN_MS;
+  }
+
+  if (
+    stage?.provider === "openrouter" &&
     error.status === 404 &&
     /no endpoints found/i.test(message)
   ) {
@@ -121,7 +154,7 @@ function getStageCooldownMs(stage, error) {
     return Math.max(parseRetryDelayMs(message) || 0, RATE_LIMIT_STAGE_COOLDOWN_MS);
   }
 
-  if (typeof error.status === 'number' && error.status >= 500) {
+  if (typeof error.status === "number" && error.status >= 500) {
     return DEFAULT_STAGE_COOLDOWN_MS;
   }
 
@@ -140,31 +173,52 @@ function markStageCooldown(stage, error) {
     until: Date.now() + cooldownMs,
     cooldownMs,
     status: error?.status || null,
-    reason: String(error?.message || '').slice(0, 240)
+    reason: String(error?.message || "").slice(0, 240)
   };
   stageCooldownState.set(getStageCacheKey(stage), entry);
   return entry;
 }
 
+function envModel(name) {
+  const value = String(process.env[name] || "").trim();
+  return value || null;
+}
+
 function getTaskModels() {
   return {
     generate: {
-      openrouterPrimary:
-        process.env.OPENROUTER_MODEL_GENERATE_PRIMARY || 'qwen/qwen3.6-plus-preview:free',
-      openrouterSecondary:
-        process.env.OPENROUTER_MODEL_GENERATE_SECONDARY || 'nvidia/nemotron-3-super-120b-a12b:free'
+      ninerouterPrimary: envModel("NINEROUTER_MODEL_GENERATE_PRIMARY"),
+      ninerouterSecondary: envModel("NINEROUTER_MODEL_GENERATE_SECONDARY"),
+      openrouterPrimary: envModel("OPENROUTER_MODEL_GENERATE_PRIMARY"),
+      openrouterSecondary: envModel("OPENROUTER_MODEL_GENERATE_SECONDARY"),
+      openrouterTertiary: envModel("OPENROUTER_MODEL_GENERATE_TERTIARY"),
+      nimPrimary: envModel("NIM_MODEL_GENERATE_PRIMARY") || envModel("NIM_MODEL_PRIMARY"),
+      nimSecondary: envModel("NIM_MODEL_GENERATE_SECONDARY") || envModel("NIM_MODEL_SECONDARY"),
+      nimTertiary: envModel("NIM_MODEL_GENERATE_TERTIARY") || envModel("NIM_MODEL_TERTIARY"),
+      geminiFallback: envModel("GEMINI_MODEL_GENERATE_FALLBACK") || envModel("GEMINI_MODEL_FALLBACK"),
+      geminiFallbackCompat: envModel("GEMINI_MODEL_GENERATE_FALLBACK_COMPAT") || envModel("GEMINI_MODEL_FALLBACK_COMPAT")
     },
     repair: {
-      openrouterPrimary:
-        process.env.OPENROUTER_MODEL_REPAIR_PRIMARY || 'nvidia/nemotron-3-nano-30b-a3b:free',
-      openrouterSecondary:
-        process.env.OPENROUTER_MODEL_REPAIR_SECONDARY || 'arcee-ai/trinity-large-preview:free'
+      ninerouterPrimary: envModel("NINEROUTER_MODEL_REPAIR_PRIMARY"),
+      ninerouterSecondary: envModel("NINEROUTER_MODEL_REPAIR_SECONDARY"),
+      openrouterPrimary: envModel("OPENROUTER_MODEL_REPAIR_PRIMARY"),
+      openrouterSecondary: envModel("OPENROUTER_MODEL_REPAIR_SECONDARY"),
+      nimPrimary: envModel("NIM_MODEL_REPAIR_PRIMARY") || envModel("NIM_MODEL_GENERATE_PRIMARY") || envModel("NIM_MODEL_PRIMARY"),
+      nimSecondary: envModel("NIM_MODEL_REPAIR_SECONDARY") || envModel("NIM_MODEL_GENERATE_SECONDARY") || envModel("NIM_MODEL_SECONDARY"),
+      geminiFallback: envModel("GEMINI_MODEL_REPAIR_FALLBACK") || envModel("GEMINI_MODEL_FALLBACK"),
+      geminiFallbackCompat: envModel("GEMINI_MODEL_REPAIR_FALLBACK_COMPAT") || envModel("GEMINI_MODEL_FALLBACK_COMPAT")
     },
     explain: {
-      openrouterPrimary:
-        process.env.OPENROUTER_MODEL_EXPLAIN_PRIMARY || 'qwen/qwen3.6-plus-preview:free',
-      openrouterSecondary:
-        process.env.OPENROUTER_MODEL_EXPLAIN_SECONDARY || 'nvidia/nemotron-3-super-120b-a12b:free'
+      ninerouterPrimary: envModel("NINEROUTER_MODEL_EXPLAIN_PRIMARY") || envModel("NINEROUTER_MODEL_GENERATE_PRIMARY"),
+      ninerouterSecondary: envModel("NINEROUTER_MODEL_EXPLAIN_SECONDARY") || envModel("NINEROUTER_MODEL_GENERATE_SECONDARY"),
+      openrouterPrimary: envModel("OPENROUTER_MODEL_EXPLAIN_PRIMARY"),
+      openrouterSecondary: envModel("OPENROUTER_MODEL_EXPLAIN_SECONDARY"),
+      openrouterTertiary: envModel("OPENROUTER_MODEL_EXPLAIN_TERTIARY"),
+      nimPrimary: envModel("NIM_MODEL_EXPLAIN_PRIMARY") || envModel("NIM_MODEL_PRIMARY") || envModel("NIM_MODEL_GENERATE_PRIMARY"),
+      nimSecondary: envModel("NIM_MODEL_EXPLAIN_SECONDARY") || envModel("NIM_MODEL_SECONDARY") || envModel("NIM_MODEL_GENERATE_SECONDARY"),
+      nimTertiary: envModel("NIM_MODEL_EXPLAIN_TERTIARY") || envModel("NIM_MODEL_TERTIARY") || envModel("NIM_MODEL_GENERATE_TERTIARY"),
+      geminiFallback: envModel("GEMINI_MODEL_EXPLAIN_FALLBACK") || envModel("GEMINI_MODEL_FALLBACK"),
+      geminiFallbackCompat: envModel("GEMINI_MODEL_EXPLAIN_FALLBACK_COMPAT") || envModel("GEMINI_MODEL_FALLBACK_COMPAT")
     }
   };
 }
@@ -173,52 +227,117 @@ function buildProviderStages(taskName) {
   const taskModels = getTaskModels();
   const taskConfig = taskModels[taskName];
   const repairConfig = taskModels.repair;
+  const roleConfig = getRoleConfig(taskName);
   const stages = [];
 
-  if (!taskConfig) {
-    throw createRouterError(`Unsupported LLM task: ${taskName}`, { status: 500, retryable: false });
-  }
-
-  if (process.env.OPENROUTER_API_KEY) {
-    if (taskConfig.openrouterPrimary) {
-      stages.push({
-        name: 'openrouter-primary',
-        provider: 'openrouter',
-        model: taskConfig.openrouterPrimary,
-        repairModel: repairConfig.openrouterPrimary
-      });
-    }
-    if (taskConfig.openrouterSecondary) {
-      stages.push({
-        name: 'openrouter-secondary',
-        provider: 'openrouter',
-        model: taskConfig.openrouterSecondary,
-        repairModel: repairConfig.openrouterSecondary
-      });
-    }
-  }
-
-  const geminiStages = getGeminiTextKeyStages();
-  for (const keyStage of geminiStages) {
+  if (taskConfig.ninerouterPrimary) {
     stages.push({
-      name: keyStage.name,
-      provider: 'gemini',
-      model: DEFAULT_GEMINI_MODEL_FALLBACK,
-      repairModel: DEFAULT_GEMINI_MODEL_FALLBACK,
-      apiKey: keyStage.apiKey
+      name: '9router-primary',
+      provider: '9router',
+      model: taskConfig.ninerouterPrimary,
+      repairModel: repairConfig.ninerouterPrimary || repairConfig.ninerouterSecondary || taskConfig.ninerouterPrimary,
+      useReasoning: false,
+      jsonFormat: true,
+      systemPrompt: roleConfig.system,
+      temperature: roleConfig.temperature,
+      maxTokens: roleConfig.maxTokens
+    });
+  }
+  if (taskConfig.ninerouterSecondary) {
+    stages.push({
+      name: '9router-secondary',
+      provider: '9router',
+      model: taskConfig.ninerouterSecondary,
+      repairModel: repairConfig.ninerouterPrimary || repairConfig.ninerouterSecondary || taskConfig.ninerouterSecondary,
+      useReasoning: false,
+      jsonFormat: true,
+      systemPrompt: roleConfig.system,
+      temperature: roleConfig.temperature,
+      maxTokens: roleConfig.maxTokens
     });
   }
 
-  if (
-    DEFAULT_GEMINI_MODEL_FALLBACK_COMPAT &&
-    DEFAULT_GEMINI_MODEL_FALLBACK_COMPAT !== DEFAULT_GEMINI_MODEL_FALLBACK
-  ) {
+  if (process.env.OPENROUTER_API_KEY) {
+    const isFreeModel = (model) => model && model.includes(':free');
+    for (const [name, model, repairModel] of [
+      ['openrouter-primary', taskConfig.openrouterPrimary, repairConfig.openrouterPrimary],
+      ['openrouter-secondary', taskConfig.openrouterSecondary, repairConfig.openrouterSecondary],
+      ['openrouter-tertiary', taskConfig.openrouterTertiary, repairConfig.openrouterSecondary]
+    ]) {
+      if (!model) continue;
+      stages.push({
+        name,
+        provider: 'openrouter',
+        model,
+        repairModel: repairModel || model,
+        useReasoning: isFreeModel(model),
+        systemPrompt: roleConfig.system,
+        temperature: roleConfig.temperature,
+        maxTokens: roleConfig.maxTokens
+      });
+    }
+  }
+
+  const hasNimApiKey = Boolean(process.env.NIM_API_KEY || process.env.NVIDIA_API_KEY);
+  if (hasNimApiKey && taskConfig.nimPrimary) {
+    stages.push({
+      name: 'nim-primary',
+      provider: 'nim',
+      model: taskConfig.nimPrimary,
+      repairModel: repairConfig.nimPrimary || repairConfig.nimSecondary || taskConfig.nimPrimary,
+      useReasoning: false,
+      jsonFormat: false,
+      systemPrompt: roleConfig.system,
+      temperature: roleConfig.temperature,
+      maxTokens: roleConfig.maxTokens
+    });
+  }
+  if (hasNimApiKey && taskConfig.nimSecondary && (taskName === 'explain' || taskName === 'generate')) {
+    stages.push({
+      name: 'nim-secondary',
+      provider: 'nim',
+      model: taskConfig.nimSecondary,
+      repairModel: repairConfig.nimPrimary || repairConfig.nimSecondary || taskConfig.nimSecondary,
+      useReasoning: false,
+      jsonFormat: false,
+      systemPrompt: roleConfig.system,
+      temperature: roleConfig.temperature,
+      maxTokens: roleConfig.maxTokens
+    });
+  }
+  if (hasNimApiKey && taskConfig.nimTertiary && taskName === 'explain') {
+    stages.push({
+      name: 'nim-tertiary',
+      provider: 'nim',
+      model: taskConfig.nimTertiary,
+      repairModel: repairConfig.nimPrimary || repairConfig.nimSecondary || taskConfig.nimTertiary,
+      useReasoning: false,
+      jsonFormat: false,
+      systemPrompt: roleConfig.system,
+      temperature: roleConfig.temperature,
+      maxTokens: roleConfig.maxTokens
+    });
+  }
+
+  const geminiStages = getGeminiTextKeyStages();
+  if (taskConfig.geminiFallback) {
+    for (const keyStage of geminiStages) {
+      stages.push({
+        name: keyStage.name,
+        provider: 'gemini',
+        model: taskConfig.geminiFallback,
+        repairModel: taskConfig.geminiFallback,
+        apiKey: keyStage.apiKey
+      });
+    }
+  }
+  if (taskConfig.geminiFallbackCompat && taskConfig.geminiFallbackCompat !== taskConfig.geminiFallback) {
     for (const keyStage of geminiStages) {
       stages.push({
         name: `${keyStage.name}-compat`,
         provider: 'gemini',
-        model: DEFAULT_GEMINI_MODEL_FALLBACK_COMPAT,
-        repairModel: DEFAULT_GEMINI_MODEL_FALLBACK_COMPAT,
+        model: taskConfig.geminiFallbackCompat,
+        repairModel: taskConfig.geminiFallbackCompat,
         apiKey: keyStage.apiKey
       });
     }
@@ -226,16 +345,15 @@ function buildProviderStages(taskName) {
 
   return stages;
 }
-
 function prioritizeStages(stages, options = {}) {
   const preferredProviders = Array.isArray(options.preferredProviders)
-    ? options.preferredProviders.map((value) => String(value || '').trim()).filter(Boolean)
+    ? options.preferredProviders.map((value) => String(value || "").trim()).filter(Boolean)
     : [];
   const preferredStageNames = Array.isArray(options.preferredStageNames)
-    ? options.preferredStageNames.map((value) => String(value || '').trim()).filter(Boolean)
+    ? options.preferredStageNames.map((value) => String(value || "").trim()).filter(Boolean)
     : [];
   const preferredModels = Array.isArray(options.preferredModels)
-    ? options.preferredModels.map((value) => String(value || '').trim()).filter(Boolean)
+    ? options.preferredModels.map((value) => String(value || "").trim()).filter(Boolean)
     : [];
 
   if (
@@ -269,10 +387,11 @@ function prioritizeStages(stages, options = {}) {
     })
     .map((entry) => entry.stage);
 }
+
 function stripMarkdownFences(text) {
-  return String(text || '')
-    .replace(/```json/gi, '')
-    .replace(/```/g, '')
+  return String(text || "")
+    .replace(/```json/gi, "")
+    .replace(/```/g, "")
     .trim();
 }
 
@@ -293,7 +412,7 @@ function extractJsonFragment(text) {
       continue;
     }
 
-    if (char === '\\') {
+    if (char === "\\") {
       escape = true;
       continue;
     }
@@ -304,8 +423,8 @@ function extractJsonFragment(text) {
     }
 
     if (inString) continue;
-    if (char === '{' || char === '[') depth += 1;
-    if (char === '}' || char === ']') depth -= 1;
+    if (char === "{" || char === "[") depth += 1;
+    if (char === "}" || char === "]") depth -= 1;
 
     if (depth === 0) {
       return cleaned.slice(start, index + 1);
@@ -318,9 +437,9 @@ function extractJsonFragment(text) {
 function normalizeValidationErrors(validationResult) {
   if (!validationResult) return [];
   if (validationResult === true) return [];
-  if (validationResult === false) return ['validation_failed'];
-  if (typeof validationResult === 'string') return [validationResult];
-  if (!Array.isArray(validationResult)) return ['validation_failed'];
+  if (validationResult === false) return ["validation_failed"];
+  if (typeof validationResult === "string") return [validationResult];
+  if (!Array.isArray(validationResult)) return ["validation_failed"];
   return validationResult.filter(Boolean).map((item) => String(item));
 }
 
@@ -335,20 +454,20 @@ function parseAndValidateJson(text, validateResult) {
       ok: false,
       rawText: text,
       fragment,
-      validationErrors: ['invalid_json'],
+      validationErrors: ["invalid_json"],
       error: createRouterError(`Invalid JSON response: ${error.message}`, {
         retryable: true,
-        code: 'invalid_json'
+        code: "invalid_json"
       })
     };
   }
 
-  if (typeof validateResult === 'function') {
+  if (typeof validateResult === "function") {
     let validationErrors;
     try {
       validationErrors = normalizeValidationErrors(validateResult(parsedValue));
     } catch (error) {
-      validationErrors = [error.message || 'validation_failed'];
+      validationErrors = [error.message || "validation_failed"];
     }
 
     if (validationErrors.length > 0) {
@@ -358,9 +477,9 @@ function parseAndValidateJson(text, validateResult) {
         fragment,
         parsedValue,
         validationErrors,
-        error: createRouterError(`Schema validation failed: ${validationErrors.join(', ')}`, {
+        error: createRouterError(`Schema validation failed: ${validationErrors.join(", ")}`, {
           retryable: true,
-          code: 'schema_invalid',
+          code: "schema_invalid",
           validationErrors
         })
       };
@@ -379,11 +498,11 @@ function parseAndValidateJson(text, validateResult) {
 function buildTaskReasoningOptions(task, options = {}) {
   const explicitReasoning = options.reasoning;
   if (explicitReasoning === null) return undefined;
-  if (explicitReasoning && typeof explicitReasoning === 'object') return explicitReasoning;
+  if (explicitReasoning && typeof explicitReasoning === "object") return explicitReasoning;
 
-  if (task !== 'generate') return undefined;
+  if (task !== "generate" && task !== "explain") return undefined;
 
-  const budget = Number.parseInt(process.env.OPENROUTER_GENERATE_REASONING_MAX_TOKENS || '512', 10);
+  const budget = Number.parseInt(process.env.OPENROUTER_GENERATE_REASONING_MAX_TOKENS || "1024", 10);
   if (!Number.isFinite(budget) || budget <= 0) return undefined;
 
   return {
@@ -399,60 +518,95 @@ function buildDefaultRepairPrompt(context) {
     validationErrors = []
   } = context;
 
-  return `You are repairing a JSON response for a strict downstream parser.
+  return `You are a JSON repair specialist. Fix invalid JSON while preserving original intent.
 
 ORIGINAL TASK:
-${String(originalPrompt || '').slice(0, 12000)}
+${String(originalPrompt || "").slice(0, 12000)}
 
 CURRENT OUTPUT:
-${String(rawText || '').slice(0, 12000)}
+${String(rawText || "").slice(0, 12000)}
 
 VALIDATION ERRORS:
-${validationErrors.length > 0 ? validationErrors.join('\n') : 'invalid_json'}
+${validationErrors.length > 0 ? validationErrors.join("\n") : "invalid_json"}
 
 RULES:
-1. Return valid JSON only.
-2. Preserve the original meaning unless a field must change to satisfy JSON/schema validity.
-3. Do not add commentary or markdown.
-4. If a value is missing, infer the smallest valid fix.
-
-FIX THE JSON NOW.`;
+1. Output ONLY valid JSON - no markdown, no explanation
+2. Fix syntax errors: missing quotes, trailing commas, unclosed brackets
+3. Preserve all original fields and values where possible
+4. If a value is missing, infer the minimal valid fix
+5. Maintain the original schema structure`;
 }
 
 function isRetryableFailure(error) {
   if (!error) return false;
   if (error.retryable) return true;
-  if (error.status === 402 || error.status === 429) return true;
-  if (typeof error.status === 'number' && error.status >= 500) return true;
+  if (error.status === 401 || error.status === 402 || error.status === 403 || error.status === 404 || error.status === 429) return true;
+  if (typeof error.status === "number" && error.status >= 500) return true;
+  const msg = String(error.message || "").toLowerCase();
+  if (
+    msg.includes("9router") ||
+    msg.includes("timeout") ||
+    msg.includes("fetch failed") ||
+    msg.includes("network") ||
+    msg.includes("rate limit") ||
+    msg.includes("quota") ||
+    msg.includes("temporarily unavailable") ||
+    msg.includes("unexpected token") ||
+    msg.includes("model")
+  ) {
+    return true;
+  }
   return false;
 }
 
+
+
+
+
+const fs = require('fs');
+const path = require('path');
+function traceLLM(stageName, model, prompt, responseText, ms) {
+  try {
+    const logPath = path.join(__dirname, '../llm_trace.log');
+    const truncPrompt = prompt.length > 1500 ? prompt.substring(0, 1500) + "\n...(truncated)" : prompt;
+    const entry = "\n========================================\n[" + new Date().toISOString() + "] STAGE: " + stageName + " | MODEL: " + model + " | TIME: " + ms + "ms\n-- PROMPT --\n" + truncPrompt + "\n-- RESPONSE --\n" + responseText + "\n";
+    fs.appendFileSync(logPath, entry);
+  } catch(e) {}
+}
+
 async function invokeStage(stage, prompt, options) {
-  const requestOptions = {
+  const start = Date.now();
+  const result = await callLLMWithFallback({
+    stages: [stage],
+    stage: stage.name,
     prompt,
-    model: stage.model,
     maxTokens: options.maxTokens,
     temperature: options.temperature,
     timeoutMs: options.timeoutMs,
     reasoning: options.reasoning,
     fetchImpl: options.fetchImpl,
-    includeRaw: options.includeRaw
-  };
-
-  if (stage.provider === 'openrouter') {
-    return callOpenRouter(requestOptions);
-  }
-
-  return callGeminiText({
-    ...requestOptions,
-    apiKey: stage.apiKey
+    includeRaw: options.includeRaw,
+    expectJson: stage.jsonFormat !== false,
+    geminiApiKey: process.env.GEMINI_API_KEY_A,
+    useStageGeminiApiKey: false,
+    annotateResult: false
   });
+  
+  traceLLM(stage.name, stage.model, prompt, result.text, Date.now() - start);
+  return result;
 }
+
+
+
+
 
 async function invokeRepairStage(stage, prompt, options) {
   const repairStage = {
     ...stage,
-    model: stage.repairModel || stage.model
+    model: stage.repairModel || stage.model,
+    // Repair always uses json_object mode, no reasoning
+    useReasoning: false,
+    systemPrompt: getRoleConfig("repair").system
   };
 
   return invokeStage(repairStage, prompt, {
@@ -486,7 +640,7 @@ async function runJsonTask(options) {
   });
   if (stages.length === 0) {
     throw createTemporaryUnavailableError(
-      createRouterError('No LLM providers configured', { retryable: true, code: 'provider_unconfigured' })
+      createRouterError("No LLM providers configured", { retryable: true, code: "provider_unconfigured" })
     );
   }
 
@@ -499,10 +653,10 @@ async function runJsonTask(options) {
         retryable: true,
         provider: stage.provider,
         model: stage.model,
-        code: 'stage_cooling_down',
+        code: "stage_cooling_down",
         retryAfterMs: Math.max(1, cooldownEntry.until - Date.now())
       });
-      logRouter('stage_skipped_cooldown', {
+      logRouter("stage_skipped_cooldown", {
         task,
         stage: stage.name,
         provider: stage.provider,
@@ -514,12 +668,31 @@ async function runJsonTask(options) {
       continue;
     }
 
-    logRouter('stage_start', {
+    if (stage.provider === "openrouter" && isOpenRouterDailyBudgetExhausted()) {
+      logRouter("stage_skipped_openrouter_daily_cap", {
+        task,
+        stage: stage.name,
+        provider: stage.provider,
+        model: stage.model,
+        usedToday: openRouterDailyUsed,
+        dailyMax: OPENROUTER_DAILY_MAX
+      });
+      lastRetryableError = createRouterError("OpenRouter daily budget exhausted", {
+        retryable: true,
+        provider: stage.provider,
+        model: stage.model,
+        code: "openrouter_daily_cap"
+      });
+      continue;
+    }
+
+    logRouter("stage_start", {
       task,
       stage: stage.name,
       provider: stage.provider,
       model: stage.model
     });
+    if (stage.provider === "openrouter") markOpenRouterCall();
 
     let response;
     try {
@@ -535,7 +708,7 @@ async function runJsonTask(options) {
       if (isRetryableFailure(error)) {
         const cooldown = markStageCooldown(stage, error);
         lastRetryableError = error;
-        logRouter('stage_retryable_failure', {
+        logRouter("stage_retryable_failure", {
           task,
           stage: stage.name,
           provider: stage.provider,
@@ -562,7 +735,7 @@ async function runJsonTask(options) {
       };
     }
 
-    const repairPrompt = typeof buildRepairPrompt === 'function'
+    const repairPrompt = typeof buildRepairPrompt === "function"
       ? buildRepairPrompt({
         task,
         stage,
@@ -580,7 +753,7 @@ async function runJsonTask(options) {
         validationErrors: parsed.validationErrors
       });
 
-    logRouter('repair_start', {
+    logRouter("repair_start", {
       task,
       stage: stage.name,
       provider: stage.provider,
@@ -614,14 +787,14 @@ async function runJsonTask(options) {
         `Invalid JSON after repair from ${stage.provider} ${stage.repairModel || stage.model}`,
         {
           retryable: true,
-          code: 'invalid_json_after_repair',
+          code: "invalid_json_after_repair",
           provider: stage.provider,
           model: stage.repairModel || stage.model,
           validationErrors: repaired.validationErrors
         }
       );
 
-      logRouter('repair_invalid_after_pass', {
+      logRouter("repair_invalid_after_pass", {
         task,
         stage: stage.name,
         provider: stage.provider,
@@ -632,7 +805,7 @@ async function runJsonTask(options) {
       if (isRetryableFailure(error)) {
         const cooldown = markStageCooldown(stage, error);
         lastRetryableError = error;
-        logRouter('repair_retryable_failure', {
+        logRouter("repair_retryable_failure", {
           task,
           stage: stage.name,
           provider: stage.provider,
@@ -658,5 +831,7 @@ module.exports = {
   isTemporaryUnavailableError,
   runJsonTask
 };
+
+
 
 

@@ -1,33 +1,244 @@
 {
-    "version": 2,
-    "functions": {
-        "api/index.js": {
-            "includeFiles": "web/**",
-            "maxDuration": 300
+  "functions": {
+    "api/index.js": {
+      "includeFiles": "web/**",
+      "maxDuration": 300
+    }
+  },
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        {
+          "key": "Content-Security-Policy",
+          "value": "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com data:; img-src 'self' data: blob:; media-src 'self' blob: data:; connect-src 'self' https://dasun.app https://sso.dasun.app; frame-src 'self' https://dasun.app https://sso.dasun.app"
+        },
+        {
+          "key": "Permissions-Policy",
+          "value": "camera=(), geolocation=(), microphone=()"
+        },
+        {
+          "key": "Referrer-Policy",
+          "value": "strict-origin-when-cross-origin"
+        },
+        {
+          "key": "X-Content-Type-Options",
+          "value": "nosniff"
+        },
+        {
+          "key": "X-Frame-Options",
+          "value": "DENY"
+        },
+        {
+          "key": "Strict-Transport-Security",
+          "value": "max-age=15552000; includeSubDomains"
         }
+      ]
+    }
+  ],
+  "rewrites": [
+    {
+      "destination": "/api/index.js",
+      "source": "/api/(.*)"
     },
-    "crons": [
-        {
-            "path": "/api/admin/warmup/n2/basic",
-            "schedule": "10 0 * * *"
-        },
-        {
-            "path": "/api/admin/warmup/n2/standard",
-            "schedule": "15 0 * * *"
-        },
-        {
-            "path": "/api/admin/warmup/n2/official",
-            "schedule": "20 0 * * *"
-        }
-    ],
-    "rewrites": [
-        {
-            "source": "/api/(.*)",
-            "destination": "/api/index.js"
-        },
-        {
-            "source": "/(.*)",
-            "destination": "/api/index.js"
-        }
-    ]
+    {
+      "destination": "/api/index.js",
+      "source": "/(.*)"
+    }
+  ],
+  "version": 2,
+  "crons": [
+    {
+      "path": "/api/admin/daily-bank/N5/basic",
+      "schedule": "20 0 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N5/standard",
+      "schedule": "20 1 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N5/official",
+      "schedule": "20 2 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N4/basic",
+      "schedule": "20 3 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N4/standard",
+      "schedule": "20 4 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N4/official",
+      "schedule": "20 5 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N3/basic",
+      "schedule": "20 6 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N3/standard",
+      "schedule": "20 7 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N3/official",
+      "schedule": "20 8 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N2/basic",
+      "schedule": "20 9 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N2/standard",
+      "schedule": "20 10 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N2/official",
+      "schedule": "20 11 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N1/basic",
+      "schedule": "20 12 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N1/standard",
+      "schedule": "20 13 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N1/official",
+      "schedule": "20 14 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N5/basic",
+      "schedule": "50 12 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N5/standard",
+      "schedule": "50 13 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N5/official",
+      "schedule": "50 14 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N4/basic",
+      "schedule": "50 15 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N4/standard",
+      "schedule": "50 16 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N4/official",
+      "schedule": "50 17 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N3/basic",
+      "schedule": "50 18 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N3/standard",
+      "schedule": "50 19 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N3/official",
+      "schedule": "50 20 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N2/basic",
+      "schedule": "50 21 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N2/standard",
+      "schedule": "50 22 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N2/official",
+      "schedule": "50 23 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N1/basic",
+      "schedule": "50 0 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N1/standard",
+      "schedule": "50 1 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/N1/official",
+      "schedule": "50 2 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/HSK1/basic",
+      "schedule": "25 0 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/HSK1/standard",
+      "schedule": "25 1 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/HSK1/official",
+      "schedule": "25 2 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/HSK2/basic",
+      "schedule": "25 3 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/HSK2/standard",
+      "schedule": "25 4 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/HSK2/official",
+      "schedule": "25 5 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/HSK3/basic",
+      "schedule": "25 6 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/HSK3/standard",
+      "schedule": "25 7 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/HSK3/official",
+      "schedule": "25 8 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/HSK4/basic",
+      "schedule": "25 9 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/HSK4/standard",
+      "schedule": "25 10 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/HSK4/official",
+      "schedule": "25 11 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/HSK5/basic",
+      "schedule": "25 12 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/HSK5/standard",
+      "schedule": "25 13 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/HSK5/official",
+      "schedule": "25 14 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/HSK6/basic",
+      "schedule": "25 15 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/HSK6/standard",
+      "schedule": "25 16 * * *"
+    },
+    {
+      "path": "/api/admin/daily-bank/HSK6/official",
+      "schedule": "25 17 * * *"
+    }
+  ]
 }

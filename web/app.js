@@ -6,12 +6,43 @@
 (function () {
     'use strict';
 
+    // PKCE (RFC 7636) helpers for OAuth2 flow with dasun.app
+    const OAUTH_CLIENT_ID = 'japanesePractice';
+
+    function generatePkceVerifier() {
+        const array = new Uint8Array(32);
+        crypto.getRandomValues(array);
+        return base64urlEncode(array);
+    }
+
+    function base64urlEncode(bytes) {
+        const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+        let result = '';
+        for (let i = 0; i < bytes.length; i += 3) {
+            const b0 = bytes[i];
+            const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
+            const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
+            result += chars[(b0 >> 2) & 0x3F];
+            result += chars[((b0 << 4) | (b1 >> 4)) & 0x3F];
+            result += i + 1 < bytes.length ? chars[((b1 << 2) | (b2 >> 6)) & 0x3F] : '';
+            result += i + 2 < bytes.length ? chars[b2 & 0x3F] : '';
+        }
+        return result;
+    }
+
+    async function generatePkceChallenge(verifier) {
+        const encoder = new TextEncoder();
+        const data = encoder.encode(verifier);
+        const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+        return base64urlEncode(new Uint8Array(hashBuffer));
+    }
+
     // ============================================
     // Configuration
     // ============================================
     const CONFIG = {
         apiBase: '/api',
-        privyAppId: null, // Set from server or use demo mode
+        privyAppId: null, // Set from server when available
         examSpecs: {},
         defaultExam: 'jlpt',
         defaultMode: 'official',
@@ -67,6 +98,7 @@
     // ============================================
     const State = {
         user: null,
+        usage: null,
         userData: null,
         currentExam: 'jlpt',
         currentMode: 'official',
@@ -157,7 +189,7 @@
         State.ttsAudio = null;
 
         // 5. Clear runtime localStorage (NOT settings/preferences)
-        const sessionKeys = ['user', 'app_session_id', 'demo_userData', 'demo_session_started_at'];
+        const sessionKeys = ['user', 'app_session_id', 'guest_userData', 'guest_notebook'];
         sessionKeys.forEach(key => {
             try { localStorage.removeItem(key); } catch (_) { }
         });
@@ -166,20 +198,25 @@
         showScreen('login-screen');
 
         // 7. Re-enable login buttons
-        const demoBtn = document.querySelector('#btn-demo-login');
-        if (demoBtn) {
-            demoBtn.disabled = false;
-            demoBtn.innerHTML = '<i class="fa-solid fa-play"></i> Vào Demo';
+        const guestBtn = document.querySelector('#btn-guest-login');
+        if (guestBtn) {
+            guestBtn.disabled = false;
+            guestBtn.textContent = 'Vào dùng thử';
         }
-        const emailBtn = document.querySelector('#btn-email-login');
-        if (emailBtn) {
-            emailBtn.disabled = false;
-        }
+        syncLoginConsent();
 
         // 8. Hide any loading overlays
         const loader = document.querySelector('#fullscreen-loader');
         if (loader) {
             loader.classList.add('hidden');
+        }
+    }
+
+    function syncLoginConsent() {
+        const consent = document.querySelector('#login-legal-consent');
+        const emailBtn = document.querySelector('#btn-email-login');
+        if (emailBtn) {
+            emailBtn.disabled = !(consent && consent.checked);
         }
     }
 
@@ -315,29 +352,6 @@
         return 'ja-JP'; // fallback
     }
 
-    function getOrCreateDemoBrowserId() {
-        const storageKey = 'demo_browser_id';
-        let browserId = localStorage.getItem(storageKey);
-        if (!browserId) {
-            browserId = (window.crypto?.randomUUID?.() || Math.random().toString(36).slice(2)).replace(/[^a-zA-Z0-9_-]/g, '');
-            localStorage.setItem(storageKey, browserId);
-        }
-        return browserId;
-    }
-
-    function clearExpiredDemoSessionIfNeeded() {
-        const startedAt = localStorage.getItem('demo_session_started_at');
-        if (!startedAt) return;
-
-        const startedMs = new Date(startedAt).getTime();
-        const maxAgeMs = 24 * 60 * 60 * 1000;
-        if (!startedMs || Number.isNaN(startedMs) || (Date.now() - startedMs) < maxAgeMs) return;
-
-        ['user', 'app_session_id', 'demo_userData', 'demo_notebook', 'demo_session_started_at', 'demo_browser_id'].forEach((key) => {
-            try { localStorage.removeItem(key); } catch (_) { }
-        });
-    }
-
     function getCurrentUiLocale() {
         const saved = State.userData?.settings?.uiLanguage;
         if (saved === 'en') return 'en';
@@ -461,13 +475,12 @@
     const Api = {
         async request(endpoint, options = {}) {
             const headers = {
-                'Content-Type': 'application/json',
-                'x-demo-session-id': getOrCreateDemoBrowserId(),
-                ...(State.user?.token ? { 'Authorization': `Bearer ${State.user.token}` } : {})
+                'Content-Type': 'application/json'
             };
 
             try {
                 const response = await fetch(`${CONFIG.apiBase}${endpoint}`, {
+                    credentials: 'include',
                     ...options,
                     headers: { ...headers, ...options.headers },
                     body: options.body ? JSON.stringify(options.body) : undefined
@@ -482,8 +495,10 @@
 
                 if (!response.ok) {
                     const error = await response.json().catch(() => ({ error: response.statusText }));
-                    const requestError = new Error(error.error || 'Request failed');
+                    const requestError = new Error(error.message || error.error || 'Request failed');
                     requestError.status = response.status;
+                    requestError.code = error.error;
+                    requestError.details = error;
                     throw requestError;
                 }
 
@@ -492,558 +507,26 @@
                 }
                 return response;
             } catch (err) {
-                console.error('API Error:', err);
+                if (err.message !== 'Session expired. Please login again.') { console.error('API Error:', err); }
                 throw err;
             }
         },
 
-        async loginDemo() {
-            const response = await fetch(`${CONFIG.apiBase}/demo-login`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'x-demo-session-id': getOrCreateDemoBrowserId()
-                }
-            });
-
-            if (!response.ok) {
-                const error = await response.json().catch(() => ({ error: response.statusText }));
-                throw new Error(error.error || 'Không thể tạo phiên demo');
-            }
-
-            return response.json();
-        },
-
-        async requestAdmin(endpoint, options = {}) {
-            const secret = options.secret || '';
-            const response = await fetch(`${CONFIG.apiBase}${endpoint}`, {
-                ...options,
-                headers: {
-                    'Content-Type': 'application/json',
-                    ...(secret ? { 'x-warmup-secret': secret } : {}),
-                    ...options.headers
-                },
-                body: options.body ? JSON.stringify(options.body) : undefined
-            });
-
-            if (!response.ok) {
-                const error = await response.json().catch(() => ({ error: response.statusText }));
-                throw new Error(error.error || 'Admin request failed');
-            }
-
-            return response.json();
-        },
-
-        async getMe() {
-            return this.request('/me', { method: 'POST' });
-        },
-
-        async getAdminLlmConfig(secret) {
-            return this.requestAdmin('/admin/llm-config', { method: 'GET', secret });
-        },
-
-        async runAdminLlmHealthcheck(secret, tasks = ['generate', 'repair', 'explain']) {
-            return this.requestAdmin('/admin/llm-healthcheck', {
-                method: 'POST',
-                secret,
-                body: { tasks }
-            });
-        },
-
-        async getUserData() {
-            const sessionId = localStorage.getItem('app_session_id');
-            const data = await this.request('/user-data', {
-                method: 'POST',
-                body: { sessionId }
-            });
-
-            // Client-side storage for Demo User
-            if (State.user?.isDemo) {
-                try {
-                    const local = localStorage.getItem('demo_userData');
-                    if (local) {
-                        const parsed = JSON.parse(local);
-                        // Merge local data with server response (which is mostly empty for demo)
-                        return { ...data, ...parsed, sessionId: data.sessionId };
-                    }
-                } catch (e) {
-                    console.error('Error loading demo local data:', e);
-                }
-            }
-
-            if (data.sessionId) {
-                localStorage.setItem('app_session_id', data.sessionId);
-            }
-            return data;
-        },
-
-        async saveUserData(data) {
-            // Client-side storage for Demo User
-            if (State.user?.isDemo) {
-                // Save the FULL current state, as 'data' might be partial
-                if (State.userData) {
-                    localStorage.setItem('demo_userData', JSON.stringify(State.userData));
-                }
-            }
-            return this.request('/user-data', { method: 'PUT', body: data });
-        },
-
-        async gradeTest(test, answers, provider, model = null, instanceKey = null, uiLanguage = getCurrentUiLocale()) {
-            // Set 300s timeout for grading
-            const controller = new AbortController();
-            const id = setTimeout(() => controller.abort(), 300000);
-
+        async loginGuest() {
+            this.showAuthLoading('Đang bắt đầu dùng thử...');
             try {
-                const body = { test, answers, provider, model, uiLanguage };
-                if (instanceKey) body.instanceKey = instanceKey;
-
-                const res = await this.request('/grade-test', {
-                    method: 'POST',
-                    body,
-                    signal: controller.signal
-                });
-                clearTimeout(id);
-                return res;
-            } catch (err) {
-                clearTimeout(id);
-                if (err.name === 'AbortError') {
-                    throw new Error('Chấm điểm quá lâu (timeout). Vui lòng thử lại.');
-                }
-                throw err;
-            }
-        },
-
-        async prepareTtsText(text, language, provider) {
-            return this.request('/prepare-tts-text', {
-                method: 'POST',
-                body: { text, language, provider }
-            });
-        },
-
-        async getTts(text, language, provider, speed = 1.0, voice = null) {
-            const response = await fetch(`${CONFIG.apiBase}/tts`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    ...(State.user?.token ? { 'Authorization': `Bearer ${State.user.token}` } : {})
-                },
-                body: JSON.stringify({ text, language, provider, speed, voice })
-            });
-
-            if (!response.ok) {
-                throw new Error('TTS generation failed');
-            }
-
-            return response.blob();
-        },
-
-        // ============ V2 API (Pool Architecture) ============
-        async startExamV2(examSpec, mode, setNo) {
-            return this.request('/exam/start', {
-                method: 'POST',
-                body: { examSpec, mode, setNo }
-            });
-        },
-
-        async fetchExamChunk(instanceKey, group_id, want_count = 3, slot_ids = null) {
-            const want = { group_id };
-            if (Array.isArray(slot_ids) && slot_ids.length > 0) {
-                want.slot_ids = slot_ids;
-            } else {
-                want.want_count = want_count;
-            }
-            return this.request('/exam/chunk', {
-                method: 'POST',
-                body: {
-                    instanceKey,
-                    want
-                }
-            });
-        },
-
-        async abandonExam(instanceKey, reason = 'abandoned') {
-            if (!instanceKey) return { success: true, skipped: true };
-            return this.request('/exam/abandon', {
-                method: 'POST',
-                body: { instanceKey, reason }
-            });
-        },
-
-        abandonExamKeepalive(instanceKey, reason = 'tab-close') {
-            if (!instanceKey) return;
-            try {
-                fetch(`${CONFIG.apiBase}/exam/abandon`, {
-                    method: 'POST',
-                    keepalive: true,
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'x-demo-session-id': getOrCreateDemoBrowserId(),
-                        ...(State.user?.token ? { 'Authorization': `Bearer ${State.user.token}` } : {})
-                    },
-                    body: JSON.stringify({ instanceKey, reason })
-                }).catch(() => { });
-            } catch (_) { }
-        },
-
-        async quickGradeV2(instanceKey, answers) {
-            return this.request('/exam/quickgrade', {
-                method: 'POST',
-                body: { instanceKey, answers }
-            });
-        },
-
-        async saveToNotebook(question, note = '', tags = []) {
-            // Client-side storage for Demo User
-            if (State.user?.isDemo) {
-                try {
-                    const local = localStorage.getItem('demo_notebook') || '[]';
-                    const notebook = JSON.parse(local);
-                    // Generate local ID
-                    const id = question.id || 'demo_' + Date.now();
-                    const entry = {
-                        question_hash: id,
-                        note,
-                        tags,
-                        created_at: new Date().toISOString(),
-                        question: question,
-                        hash: id, // Mimic server response
-                        content: question // Mimic joined query
-                    };
-
-                    // Simple dedupe by hash/id (remove old if exists)
-                    const idx = notebook.findIndex(n => n.question_hash === id);
-                    if (idx >= 0) notebook.splice(idx, 1);
-
-                    notebook.unshift(entry);
-                    localStorage.setItem('demo_notebook', JSON.stringify(notebook));
-                    return { success: true, hash: id };
-                } catch (e) {
-                    console.error('Error saving demo notebook:', e);
-                    throw e;
-                }
-            }
-
-            const token = State.user?.token;
-            const res = await fetch('/api/notebook', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    ...(token ? { 'Authorization': `Bearer ${token}` } : {})
-                },
-                body: JSON.stringify({ question, note, tags })
-            });
-            if (!res.ok) throw new Error('Failed to save to notebook');
-            return await res.json();
-        },
-
-        async removeFromNotebook(question) {
-            // Client-side storage for Demo User
-            if (State.user?.isDemo) {
-                try {
-                    const local = localStorage.getItem('demo_notebook') || '[]';
-                    let notebook = JSON.parse(local);
-                    const id = question.hash || question.question_hash || question.id;
-                    notebook = notebook.filter(n => n.question_hash !== id && n.hash !== id);
-                    localStorage.setItem('demo_notebook', JSON.stringify(notebook));
-                    return { success: true };
-                } catch (e) { console.error('Error removing demo notebook:', e); }
-            }
-
-            const token = State.user?.token;
-            const res = await fetch('/api/notebook', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    ...(token ? { 'Authorization': `Bearer ${token}` } : {})
-                },
-                body: JSON.stringify({ question, action: 'remove' })
-            });
-            if (!res.ok) throw new Error('Failed to remove from notebook');
-            return await res.json();
-        },
-
-        async getNotebook() {
-            // Client-side storage for Demo User
-            if (State.user?.isDemo) {
-                try {
-                    const local = localStorage.getItem('demo_notebook') || '[]';
-                    return { items: JSON.parse(local) };
-                } catch (e) { return { items: [] }; }
-            }
-
-            const token = State.user?.token;
-            const res = await fetch('/api/notebook', {
-                headers: token ? { 'Authorization': `Bearer ${token}` } : {}
-            });
-            if (!res.ok) throw new Error('Failed to fetch notebook');
-            return await res.json();
-        }
-    };
-
-    // ============================================
-    // Auth Module (Privy SDK Integration)
-    // ============================================
-    const Auth = {
-        privy: null,
-        pendingEmail: null,
-
-        async init() {
-            // Get Privy config from server first
-            let config = { privyAppId: 'demo-app-id' };
-            try {
-                const configRes = await fetch('/api/config');
-                config = await configRes.json();
-                // console.log('Privy config loaded'); // Security: Do not log config object
-            } catch (err) {
-                console.error('Failed to load config:', err);
-            }
-
-            // Only try to initialize Privy SDK if configured
-            if (config.privyAppId && config.privyAppId !== 'demo-app-id') {
-                console.log('Initializing Privy SDK...');
-                try {
-                    // Use bundled Privy SDK from main.js
-                    const { Privy, LocalStorage } = window.PrivySDK || {};
-
-                    if (!Privy) {
-                        throw new Error('Privy SDK not loaded. Make sure to run via Vite.');
-                    }
-
-                    this.privy = new Privy({
-                        appId: config.privyAppId,
-                        clientId: config.privyClientId,
-                        storage: LocalStorage ? new LocalStorage() : undefined
-                    });
-                    console.log('Privy SDK initialized successfully');
-                    console.log('Privy.auth methods:', this.privy.auth ? Object.keys(this.privy.auth) : 'none');
-                } catch (err) {
-                    console.error('Privy SDK init failed:', err);
-                    showToast('Không thể khởi tạo Privy. Sử dụng chế độ demo.', 'warning');
-                    this.privy = null;
-                }
-            } else {
-                console.log('Privy not configured, using demo mode');
-            }
-
-            clearExpiredDemoSessionIfNeeded();
-
-            // Check for saved demo session
-            const savedUser = localStorage.getItem('user');
-            if (savedUser) {
-                try {
-                    const user = JSON.parse(savedUser);
-                    await this.handleAuthSuccess(user, true);
-                    return;
-                } catch (e) {
-                    localStorage.removeItem('user');
-                }
-            }
-        },
-
-        showAuthLoading(message) {
-            const loader = $('#fullscreen-loader');
-            const loaderText = $('#fullscreen-loader-text');
-            if (loader && loaderText) {
-                loader.classList.remove('hidden');
-                loaderText.textContent = message || 'Đang tải...';
-            }
-        },
-
-        hideAuthLoading() {
-            const loader = $('#fullscreen-loader');
-            if (loader) loader.classList.add('hidden');
-        },
-
-        async loginWithEmail() {
-            if (this.privy) {
-                // Show email modal
-                this.showEmailModal();
-            } else {
-                // Demo mode - direct login
-                await this.loginDemo();
-            }
-        },
-
-        showEmailModal() {
-            const modal = $('#email-modal');
-            const input = $('#email-input');
-            const error = $('#email-error');
-            let cleanupModal = () => { };
-            const closeModal = () => cleanupModal();
-
-            cleanupModal = openModal(modal, {
-                initialFocus: input,
-                onRequestClose: closeModal
-            });
-            input.value = '';
-            input.removeAttribute('aria-invalid');
-            error.classList.add('hidden');
-            input.oninput = () => {
-                error.classList.add('hidden');
-                input.removeAttribute('aria-invalid');
-            };
-
-            // Set up handlers
-            $('#btn-send-otp').onclick = async () => {
-                const email = input.value.trim();
-                if (!email || !email.includes('@')) {
-                    error.textContent = 'Vui lòng nhập email hợp lệ';
-                    error.classList.remove('hidden');
-                    input.setAttribute('aria-invalid', 'true');
-                    return;
-                }
-
-                try {
-                    input.removeAttribute('aria-invalid');
-                    $('#btn-send-otp').disabled = true;
-                    $('#btn-send-otp').textContent = 'Đang gửi...';
-
-                    await this.privy.auth.email.sendCode(email);
-                    this.pendingEmail = email;
-                    closeModal();
-                    this.showOTPModal(email);
-                } catch (err) {
-                    error.textContent = 'Không thể gửi OTP: ' + err.message;
-                    error.classList.remove('hidden');
-                    input.setAttribute('aria-invalid', 'true');
-                } finally {
-                    $('#btn-send-otp').disabled = false;
-                    $('#btn-send-otp').textContent = 'Gửi mã OTP';
-                }
-            };
-
-            $('#btn-cancel-email').onclick = () => {
-                closeModal();
-            };
-        },
-
-        showOTPModal(email) {
-            const modal = $('#otp-modal');
-            const input = $('#otp-input');
-            const error = $('#otp-error');
-            const display = $('#otp-email-display');
-            let cleanupModal = () => { };
-            const closeModal = () => cleanupModal();
-
-            cleanupModal = openModal(modal, {
-                initialFocus: input,
-                onRequestClose: () => {
-                    this.pendingEmail = null;
-                    closeModal();
-                }
-            });
-            display.textContent = `Nhập mã OTP đã gửi đến ${email}`;
-            input.value = '';
-            input.removeAttribute('aria-invalid');
-            error.classList.add('hidden');
-            input.oninput = () => {
-                error.classList.add('hidden');
-                input.removeAttribute('aria-invalid');
-            };
-
-            // Set up handlers
-            $('#btn-verify-otp').onclick = async () => {
-                const code = input.value.trim();
-                if (!code || code.length !== 6) {
-                    error.textContent = 'Vui lòng nhập mã 6 số';
-                    error.classList.remove('hidden');
-                    input.setAttribute('aria-invalid', 'true');
-                    return;
-                }
-
-                try {
-                    input.removeAttribute('aria-invalid');
-                    $('#btn-verify-otp').disabled = true;
-                    $('#btn-verify-otp').textContent = 'Đang xác thực...';
-                    this.showAuthLoading('Đang xác thực OTP...');
-
-                    const session = await this.privy.auth.email.loginWithCode(this.pendingEmail, code);
-                    closeModal();
-                    await this.handlePrivySession(session);
-                } catch (err) {
-                    this.hideAuthLoading();
-                    error.textContent = 'Mã OTP không đúng hoặc đã hết hạn';
-                    error.classList.remove('hidden');
-                    input.setAttribute('aria-invalid', 'true');
-                } finally {
-                    $('#btn-verify-otp').disabled = false;
-                    $('#btn-verify-otp').textContent = 'Xác nhận';
-                }
-            };
-
-            $('#btn-cancel-otp').onclick = () => {
-                this.pendingEmail = null;
-                closeModal();
-            };
-        },
-
-        async handlePrivySession(session) {
-            console.log('Privy session received:', session);
-
-            try {
-                // Extract user info from session
-                const user = session.user;
-                const accessToken = session.token || session.privy_access_token;
-
-                // Get email from linked_accounts
-                const emailAccount = user.linked_accounts?.find(acc => acc.type === 'email');
-                const email = emailAccount?.address || user.email?.address || 'user@privy.io';
-
+                const guestSession = await Api.loginGuest();
                 State.user = {
-                    email: email,
-                    token: accessToken,
-                    isDemo: false,
-                    privyUser: user
+                    email: guestSession.email || 'guest@localhost',
+                    isGuest: true
                 };
-
-                console.log('User logged in:', State.user.email);
-
-                localStorage.setItem('user', JSON.stringify({
-                    email: State.user.email,
-                    token: State.user.token,
-                    isDemo: false
-                }));
-
+                localStorage.setItem('user', JSON.stringify({ email: State.user.email, isGuest: true }));
                 await this.loadUserData();
                 this.updateUI();
                 showScreen('home-screen');
-            } finally {
-                this.hideAuthLoading();
-            }
-        },
-
-        async loginDemo() {
-            const demoSession = await Api.loginDemo();
-            return this.handleAuthSuccess({
-                email: demoSession.email || 'demo@example.com',
-                token: demoSession.token,
-                isDemo: true
-            });
-        },
-
-        async handleAuthSuccess(user, isRestore = false) {
-            this.showAuthLoading(isRestore ? 'Đang khôi phục phiên...' : 'Đang đăng nhập...');
-
-            try {
-                const isDemoUser = Boolean(user?.isDemo || user?.token === 'demo-token');
-                State.user = {
-                    email: user.email || 'demo@example.com',
-                    token: user.token || null,
-                    isDemo: isDemoUser
-                };
-
-                localStorage.setItem('user', JSON.stringify({
-                    email: State.user.email,
-                    token: State.user.token,
-                    isDemo: State.user.isDemo
-                }));
-                if (State.user.isDemo) {
-                    localStorage.setItem('demo_session_started_at', new Date().toISOString());
-                }
-
-                await this.loadUserData();
-                this.updateUI();
-                showScreen('home-screen');
+            } catch (err) {
+                console.error('Guest login failed', err);
+                showToast('Không thể tạo phiên dùng thử', 'error');
             } finally {
                 this.hideAuthLoading();
             }
@@ -1051,14 +534,10 @@
 
         async loadUserData() {
             try {
-                const meData = await Api.getMe();
-                State.user.userId = meData.userId;
-                State.user.email = meData.email;
-
                 State.userData = await Api.getUserData();
 
-                // Check nickname (Skip for demo user)
-                if (State.userData && State.userData.nickname === null && !State.user.isDemo) {
+                // Check nickname (Skip for guest user)
+                if (State.userData && State.userData.nickname === null && !State.user.isGuest) {
                     this.showNicknameModal();
                 }
 
@@ -1098,52 +577,75 @@
                     closeModal();
                 } catch (err) {
                     console.error('Save nickname error:', err);
-                    showToast('Lỗi lưu biệt danh', 'error');
+                    showToast('Không thể lưu tên', 'error');
                 }
             };
 
             btnSave.onclick = () => {
                 const name = input.value.trim();
-                if (name) {
-                    input.removeAttribute('aria-invalid');
-                    saveNickname(name);
+                if (!name) {
+                    input.setAttribute('aria-invalid', 'true');
                     return;
                 }
-                input.setAttribute('aria-invalid', 'true');
-                input.focus();
+                saveNickname(name);
             };
 
             btnSkip.onclick = () => {
-                saveNickname(State.user.email);
+                saveNickname(State.user.email.split('@')[0]);
             };
         },
 
         async logout() {
+            const wasGuest = State.user?.isGuest;
+            State.user = null;
+            State.userData = null;
+            State.usage = null;
+            localStorage.removeItem('user');
             resetAppState('logout');
 
-            if (this.privy) {
-                try {
-                    await this.privy.auth.logout();
-                } catch (e) {
-                    // Expected if session already expired or user logged out elsewhere
-                    console.log('Privy session cleanup:', e.message || 'already logged out');
-                }
+            try { await fetch('/api/logout', { method: 'POST', credentials: 'include' }); } catch (_) { }
+            if (wasGuest) return;
+
+            const returnUrl = encodeURIComponent(window.location.origin + window.location.pathname);
+            const baseUrl = this.config?.dasunPublicBaseUrl || 'https://dasun.app';
+            let logoutUrl = `${baseUrl}/logout?return_to=${returnUrl}`;
+
+            const match = document.cookie.match(new RegExp('(^| )dash_csrf_token=([^;]+)'));
+            if (match) {
+                logoutUrl += '&logout_token=' + match[2];
+            }
+
+            window.location.href = logoutUrl;
+        },
+
+        async refreshCredits() {
+            try {
+                const usage = await Api.getUsage();
+                State.usage = usage;
+                this.updateCreditBadge(usage);
+            } catch (err) {
+                console.warn('Could not fetch credit usage:', err);
             }
         },
 
-        updateUI() {
-            if (State.user) {
-                $('#user-email').textContent = State.user.email;
-
-                // Update last activity
-                if (State.userData?.history?.length > 0) {
-                    const last = State.userData.history[State.userData.history.length - 1];
-                    const date = new Date(last.date).toLocaleDateString('vi-VN');
-                    $('#last-activity').textContent = `Lần cuối: ${last.exam} - ${date}`;
-                } else {
-                    $('#last-activity').textContent = 'Chưa có lịch sử làm bài';
-                }
+        updateCreditBadge(usage) {
+            const badge = $('#credit-badge');
+            const countEl = $('#credit-count');
+            const tierEl = $('#credit-tier');
+            if (!badge) return;
+            if (!usage) {
+                badge.style.display = 'none';
+                return;
             }
+            badge.style.display = 'inline-flex';
+            if (countEl) countEl.innerHTML = `Daily: ${usage.remaining}/${usage.dailyLimit} | Credits: ${usage.purchased || 0}`;
+            if (tierEl) tierEl.textContent = ` (${usage.planKey})`;
+        },
+
+        updateUI() {
+            if (!State.user) return;
+            $('#user-email').textContent = State.user.isGuest ? 'Khách' : (State.userData?.nickname || State.user.email);
+            this.refreshCredits();
         }
     };
 
@@ -1174,13 +676,19 @@
                 }
                 if (!sourceSpec) throw new Error('Exam spec not found');
 
-                const displayName = sourceSpec.display_name_vi || examType.toUpperCase();
-                const displayNameWithLevel = displayName.toLowerCase().includes(String(level || '').toLowerCase())
+                const levelEntry = Array.isArray(sourceSpec.levels)
+                    ? sourceSpec.levels.find((l) => String(l.level || '').toUpperCase() === String(level || '').toUpperCase())
+                    : null;
+                const levelSpec = levelEntry
+                    ? (() => { const { levels, ...rest } = sourceSpec; return { ...rest, ...levelEntry }; })()
+                    : sourceSpec;
+                const levelToken = String(level || '').toLowerCase();
+                const displayName = levelSpec.display_name_vi || sourceSpec.display_name_vi || examType.toUpperCase();
+                const displayNameWithLevel = displayName.toLowerCase().replace(/\s+/g, '').includes(levelToken)
                     ? displayName
                     : `${displayName} ${level}`;
-
                 const spec = {
-                    ...sourceSpec,
+                    ...levelSpec,
                     exam_id: specKey,
                     level: level,
                     display_name_vi: displayNameWithLevel
@@ -1217,8 +725,30 @@
             return scaledSpec;
         },
 
-        pickReadingMondaiIds(mode = 'standard') {
-            const readingMondai = ['M8', 'M9', 'M10', 'M11', 'M12'];
+        getTypePrefix(type) {
+            const t = String(type || '');
+            if (t.startsWith('reading_')) return 'reading';
+            if (t.startsWith('listening_')) return 'listening';
+            if (t.startsWith('writing_')) return 'writing';
+            return 'other';
+        },
+
+        getMondaiIdsForSection(spec, section) {
+            const ids = [];
+            for (const group of spec.groups || []) {
+                for (const mondai of group.mondai || []) {
+                    const prefix = this.getTypePrefix(mondai.types?.[0]);
+                    if (section === 'reading' && prefix === 'reading') ids.push(mondai.mondai_id);
+                    else if (section === 'listening' && prefix === 'listening') ids.push(mondai.mondai_id);
+                    else if (section === 'writing' && prefix === 'writing') ids.push(mondai.mondai_id);
+                    else if (section === 'vocab-grammar' && prefix === 'other') ids.push(mondai.mondai_id);
+                }
+            }
+            return ids;
+        },
+
+        pickReadingMondaiIds(spec, mode = 'standard') {
+            const readingMondai = this.getMondaiIdsForSection(spec, 'reading');
             let mondaiCount;
 
             switch (mode) {
@@ -1226,7 +756,7 @@
                     mondaiCount = Math.floor(Math.random() * 2) + 1;
                     break;
                 case 'standard':
-                    mondaiCount = Math.floor(Math.random() * 2) + 3;
+                    mondaiCount = Math.floor(Math.random() * 3) + 1;
                     break;
                 case 'official':
                 default:
@@ -1247,45 +777,25 @@
             if (normalizedSections.length === 0 || normalizedSections.includes('full')) return spec;
 
             const filteredSpec = JSON.parse(JSON.stringify(spec));
-            const sectionMondaiMap = {
-                'vocab-grammar': ['M1', 'M2', 'M3', 'M4', 'M5', 'M6', 'M7'],
-                'reading': ['M8', 'M9', 'M10', 'M11', 'M12'],
-                'listening': ['L1', 'L2', 'L3', 'L4', 'L5']
-            };
-
-            const allowedMainMondai = new Set();
+            const allowedMondaiIds = new Set();
             const allowedGroupIds = new Set();
 
             normalizedSections.forEach((section) => {
-                if (section === 'reading') {
-                    this.pickReadingMondaiIds(mode).forEach(id => allowedMainMondai.add(id));
-                    allowedGroupIds.add('main');
-                    return;
-                }
-
-                if (section === 'listening') {
-                    allowedGroupIds.add('listening');
-                    return;
-                }
-
-                (sectionMondaiMap[section] || []).forEach(id => allowedMainMondai.add(id));
-                if ((sectionMondaiMap[section] || []).some(id => id.startsWith('M'))) {
-                    allowedGroupIds.add('main');
+                const ids = this.getMondaiIdsForSection(spec, section);
+                ids.forEach(id => allowedMondaiIds.add(id));
+                for (const group of spec.groups || []) {
+                    if (group.mondai && group.mondai.some(m => ids.includes(m.mondai_id))) {
+                        allowedGroupIds.add(group.group_id);
+                    }
                 }
             });
 
-            filteredSpec.groups = filteredSpec.groups.filter(group => {
-                if (group.group_id === 'main') {
-                    if (!allowedGroupIds.has('main')) return false;
-                    group.mondai = group.mondai.filter(m => allowedMainMondai.has(m.mondai_id));
-                    return group.mondai.length > 0;
+            filteredSpec.groups = (filteredSpec.groups || []).filter(group => {
+                if (!allowedGroupIds.has(group.group_id)) return false;
+                if (allowedMondaiIds.size > 0) {
+                    group.mondai = group.mondai.filter(m => allowedMondaiIds.has(m.mondai_id));
                 }
-
-                if (group.group_id === 'listening') {
-                    return allowedGroupIds.has('listening');
-                }
-
-                return false;
+                return group.mondai && group.mondai.length > 0;
             });
 
             const baseTimeLimits = filteredSpec.scaled_time_limits || filteredSpec.official_time_limits_sec;
@@ -1698,8 +1208,7 @@
                 fetch(`${CONFIG.apiBase}/tts/stream`, {
                     method: 'POST',
                     headers: {
-                        'Content-Type': 'application/json',
-                        ...(State.user?.token ? { 'Authorization': `Bearer ${State.user.token}` } : {})
+                        'Content-Type': 'application/json'
                     },
                     body: JSON.stringify({ text, language, provider }),
                     signal
@@ -1919,8 +1428,7 @@
                     const response = await fetch(`${CONFIG.apiBase}/tts/stream`, {
                         method: 'POST',
                         headers: {
-                            'Content-Type': 'application/json',
-                            ...(State.user?.token ? { 'Authorization': `Bearer ${State.user.token}` } : {})
+                            'Content-Type': 'application/json'
                         },
                         body: JSON.stringify({ text, language })
                     });
@@ -2585,6 +2093,7 @@
 
                 this.stopProgress();
                 this.isStartingTest = false; // Reset after successful start
+                Auth.refreshCredits();
                 showScreen('test-screen');
                 this.initializeTest();
                 console.log('Test Initialized (V2).');
@@ -2596,7 +2105,11 @@
                 this.stopProgress();
                 this.isStartingTest = false; // Reset on error
                 console.error('Start Test V2 Error:', err);
-                showToast('Lỗi khởi tạo bài thi: ' + err.message, 'error');
+                if (err.code === 'CREDITS_EXHAUSTED') {
+                    showToast('Hạn mức tạo bài thi hôm nay đã hết. Tự động reset lúc 00:00 UTC.', 'error');
+                } else {
+                    showToast('Lỗi khởi tạo bài thi: ' + err.message, 'error');
+                }
                 showScreen('home-screen');
             }
         },
@@ -3253,7 +2766,7 @@
                     return `
         <div class="question-item placeholder-item" data-question-id="${item.id}">
           <div class="question-number">Câu ${idx + 1}</div>
-          <div class="question-prompt text-muted" style="text-align: center; padding: 2rem; color: #888;">
+          <div class="question-prompt text-muted" style="text-align: center; padding: 2rem; color: var(--text-muted);">
             <i class="fa-solid fa-spinner fa-spin"></i> Đang hoàn thiện nội dung câu hỏi...
           </div>
         </div>
@@ -4083,6 +3596,30 @@
     // Review UI
     // ============================================
     const ReviewUI = {
+        syncScoreGradient() {
+            const ring = $('#score-ring');
+            if (!ring) return;
+
+            const svg = ring.closest('svg');
+            if (!svg) return;
+
+            let gradient = svg.querySelector('#scoreGradient');
+            if (!gradient) {
+                const defs = document.createElementNS('http://www.w3.org/2000/svg', 'defs');
+                defs.innerHTML = '<linearGradient id="scoreGradient" x1="0%" y1="0%" x2="100%" y2="0%"></linearGradient>';
+                svg.insertBefore(defs, svg.firstChild);
+                gradient = svg.querySelector('#scoreGradient');
+            }
+
+            const styles = getComputedStyle(document.documentElement);
+            const start = styles.getPropertyValue('--accent-primary').trim() || '#d9ac42';
+            const end = styles.getPropertyValue('--accent-secondary').trim() || '#f0c869';
+            gradient.innerHTML = `
+          <stop offset="0%" style="stop-color:${start}"/>
+          <stop offset="100%" style="stop-color:${end}"/>
+        `;
+        },
+
         render() {
             const feedback = State.feedback;
             const test = State.test;
@@ -4115,18 +3652,7 @@
             ring.style.strokeDasharray = circumference;
             ring.style.strokeDashoffset = circumference - (percentage / 100) * circumference;
 
-            // Add gradient def if not exists
-            const svg = ring.closest('svg');
-            if (!svg.querySelector('#scoreGradient')) {
-                const defs = document.createElementNS('http://www.w3.org/2000/svg', 'defs');
-                defs.innerHTML = `
-          <linearGradient id="scoreGradient" x1="0%" y1="0%" x2="100%" y2="0%">
-            <stop offset="0%" style="stop-color:#6366f1"/>
-            <stop offset="100%" style="stop-color:#8b5cf6"/>
-          </linearGradient>
-        `;
-                svg.insertBefore(defs, svg.firstChild);
-            }
+            this.syncScoreGradient();
 
             // Score by group
             const scoreGroupNodes = Object.entries(scoreSummary.score_by_group || {})
@@ -4729,39 +4255,207 @@
                 html.removeAttribute('data-theme');
             }
             this.updateToggleButton();
+            if (typeof ReviewUI !== 'undefined' && ReviewUI.syncScoreGradient) {
+                ReviewUI.syncScoreGradient();
+            }
         },
 
         updateToggleButton() {
             const btn = $('#btn-theme-toggle');
             if (btn) {
+                const nextThemeLabel = this.currentTheme === 'dark' ? 'Chuyển sang chế độ sáng' : 'Chuyển sang chế độ tối';
                 btn.innerHTML = this.currentTheme === 'dark' ? '<i class="fa-solid fa-sun"></i>' : '<i class="fa-solid fa-moon"></i>';
-                btn.title = this.currentTheme === 'dark' ? 'Chuyển sang chế độ sáng' : 'Chuyển sang chế độ tối';
+                btn.title = nextThemeLabel;
+                btn.setAttribute('aria-label', nextThemeLabel);
             }
-        }
-    };
+        } 
+            };
 
-    const AdminUI = {
-        storageKey: 'admin_warmup_secret',
-        config: null,
+            // ============================================
+            // Subscription UI
+            // ============================================
+            const SubscriptionUI = {
+            async init() {
+                this.bindEvents();
+            },
 
-        init() {
-            const secretInput = $('#admin-secret');
-            if (!secretInput) return;
+            bindEvents() {
+                if (this._bound) return;
+                this._bound = true;
+                $('#btn-back-subscription')?.addEventListener('click', () => showScreen('home-screen'));
+                $('#btn-theme-toggle-sub')?.addEventListener('click', () => Theme.toggle());
+                $('#btn-logout-sub')?.addEventListener('click', () => Auth.logout());
+                $('#btn-open-redeem')?.addEventListener('click', () => this.openRedeemModal());
+                $('#btn-submit-redeem')?.addEventListener('click', () => this.submitRedeem());
+                $('#btn-cancel-redeem')?.addEventListener('click', () => this.closeRedeemModal());
+                $('#redeem-code-input')?.addEventListener('keydown', (event) => {
+                    if (event.key === 'Enter') {
+                        event.preventDefault();
+                        this.submitRedeem();
+                    }
+                });
+            },
 
-            const savedSecret = sessionStorage.getItem(this.storageKey) || '';
-            secretInput.value = savedSecret;
+            async loadSubscriptionData() {
+                try {
+                    const usage = await Api.getUsage();
+                    const sub = usage || {};
+                    const planCard = $('#sub-current-plan');
+                    const planNameEl = $('#sub-current-plan-name');
+                    const planStatusEl = $('#sub-current-plan-status');
+                    const creditsEl = $('#sub-current-credits');
+                    const dailyEl = $('#sub-current-daily');
+                    const subCountEl = $('#sub-credit-count');
+                    const subTierEl = $('#sub-credit-tier');
+                    
+                    if (planCard) planCard.style.display = 'block';
+                    if (planNameEl) planNameEl.textContent = sub.planKey ? String(sub.planKey).toUpperCase() : 'Free Tier';
+                    if (planStatusEl) planStatusEl.innerHTML = `<span class="status-pill status-pill--active">${sub.planKey && sub.planKey !== 'free' ? 'active' : 'free'}</span>`;
+                    if (creditsEl) creditsEl.textContent = `${sub.purchased || 0} credits`;
+                    if (dailyEl) dailyEl.textContent = `${sub.remaining || 0}/${sub.dailyLimit || 0} credits / ngày`;
+                    if (subCountEl) subCountEl.innerHTML = `Daily: ${sub.remaining || 0}/${sub.dailyLimit || 0} | Credits: ${sub.purchased || 0}`;
+                    if (subTierEl) subTierEl.textContent = ` (${sub.planKey || 'free'})`;
+                    
+                    const grid = $('#sub-plans-grid');
+                    if (grid) {
+                        grid.innerHTML = `<div style="text-align: center; padding: 2rem;">
+                            <h3>Quản lý thanh toán và gói cước tại Dasun Dashboard</h3>
+                            <p style="margin-top: 1rem; color: var(--text-muted);">
+                                Nhấn vào nút bên dưới để chuyển đến trang quản lý gói cước trung tâm của hệ sinh thái Dasun.
+                            </p>
+                            <a href="https://dashboard.dasun.app/subscription" class="btn btn-primary" style="margin-top: 1.5rem; display: inline-block;">Đi đến Dasun Dashboard</a>
+                        </div>`;
+                    }
+                } catch (err) {
+                    console.error('Failed to load subscription data:', err);
+                }
+            },
 
-            secretInput.addEventListener('input', (event) => {
-                sessionStorage.setItem(this.storageKey, event.target.value.trim());
-            });
+            openRedeemModal() {
+                const modal = $('#redeem-modal');
+                const errorEl = $('#redeem-error');
+                const input = $('#redeem-code-input');
+                if (errorEl) {
+                    errorEl.textContent = '';
+                    errorEl.classList.add('hidden');
+                }
+                if (input) input.value = '';
+                this._redeemCleanup = openModal(modal, {
+                    initialFocus: input,
+                    onRequestClose: () => this.closeRedeemModal()
+                });
+            },
 
-            $('#btn-admin-load')?.addEventListener('click', () => this.loadConfig());
-            $('#btn-admin-healthcheck')?.addEventListener('click', () => this.runHealthcheck());
-        },
+            closeRedeemModal() {
+                if (typeof this._redeemCleanup === 'function') {
+                    this._redeemCleanup();
+                    this._redeemCleanup = null;
+                }
+            },
 
-        getSecret() {
-            return ($('#admin-secret')?.value || '').trim();
-        },
+            setRedeemError(message) {
+                const errorEl = $('#redeem-error');
+                if (!errorEl) return;
+                if (!message) {
+                    errorEl.textContent = '';
+                    errorEl.classList.add('hidden');
+                    return;
+                }
+                errorEl.textContent = message;
+                errorEl.classList.remove('hidden');
+            },
+
+            startLockoutCountdown(seconds) {
+                this.lockoutSeconds = seconds;
+                const input = $('#redeem-code-input');
+                const submitBtn = $('#btn-submit-redeem');
+                if (input) input.disabled = true;
+                if (submitBtn) {
+                    submitBtn.disabled = true;
+                    submitBtn.textContent = `Chờ ${this.lockoutSeconds}s`;
+                }
+                if (this._lockoutTimer) clearInterval(this._lockoutTimer);
+                this._lockoutTimer = setInterval(() => {
+                    if (this.lockoutSeconds > 1) {
+                        this.lockoutSeconds -= 1;
+                        if (submitBtn) submitBtn.textContent = `Chờ ${this.lockoutSeconds}s`;
+                    } else {
+                        this.lockoutSeconds = 0;
+                        clearInterval(this._lockoutTimer);
+                        this._lockoutTimer = null;
+                        if (input) input.disabled = false;
+                        if (submitBtn) {
+                            submitBtn.disabled = false;
+                            submitBtn.textContent = 'Redeem';
+                        }
+                    }
+                }, 1000);
+            },
+
+            async submitRedeem() {
+                if (this.lockoutSeconds > 0) return;
+                const input = $('#redeem-code-input');
+                const code = (input?.value || '').trim();
+                const submitBtn = $('#btn-submit-redeem');
+                if (!code) {
+                    this.setRedeemError('Vui lòng nhập mã redeem.');
+                    return;
+                }
+                this.setRedeemError('');
+                if (submitBtn) submitBtn.disabled = true;
+                try {
+                    const result = await Api.redeemCoupon(code);
+                    this.closeRedeemModal();
+                    const successEl = $('#sub-success-message');
+                    const errorEl = $('#sub-error-message');
+                    if (errorEl) {
+                        errorEl.textContent = '';
+                        errorEl.classList.add('hidden');
+                    }
+                    if (successEl) {
+                        if (result.coupon_type === 'plan_grant' && result.reward?.display_name) {
+                            successEl.textContent = `Đã redeem mã. Gói hiện tại: ${result.reward.display_name}.`;
+                        } else if (result.reward?.credits) {
+                            successEl.textContent = `Đã redeem mã. +${result.reward.credits} credits.`;
+                        } else {
+                            successEl.textContent = 'Đã redeem mã thành công.';
+                        }
+                        successEl.classList.remove('hidden');
+                    }
+                    await this.loadSubscriptionData();
+                } catch (err) {
+                    const retryAfter = err?.details?.details?.retry_after_seconds || err?.details?.retry_after_seconds;
+                    if (typeof retryAfter === 'number' && retryAfter > 0) {
+                        this.startLockoutCountdown(retryAfter);
+                    }
+                    this.setRedeemError(err.message || 'Không thể redeem mã này.');
+                } finally {
+                    if (submitBtn && (!this.lockoutSeconds || this.lockoutSeconds <= 0)) {
+                        submitBtn.disabled = false;
+                    }
+                }
+            }
+        };
+
+            const AdminUI = {
+                    config: null,
+
+                    init() {
+                        const secretInput = $('#admin-secret');
+                        if (!secretInput) return;
+
+                        const panel = $('.admin-panel');
+                        if (panel && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')) {
+                            panel.removeAttribute('hidden');
+                        }
+
+                        $('#btn-admin-load')?.addEventListener('click', () => this.loadConfig());
+                        $('#btn-admin-healthcheck')?.addEventListener('click', () => this.runHealthcheck());
+                    },
+
+                    getSecret() {
+                        return ($('#admin-secret')?.value || '').trim();
+                    },
 
         setBadge(tone, text) {
             const badge = $('#admin-health-badge');
@@ -4920,8 +4614,13 @@
     function initEventHandlers() {
         // Auth
         $('#btn-email-login').addEventListener('click', () => Auth.loginWithEmail());
+        const legalConsent = $('#login-legal-consent');
+        if (legalConsent) {
+            legalConsent.addEventListener('change', syncLoginConsent);
+            syncLoginConsent();
+        }
 
-        $('#btn-demo-login').addEventListener('click', async (e) => {
+        $('#btn-guest-login').addEventListener('click', async (e) => {
             const btn = e.target.closest('button');
             if (btn.disabled) return;
 
@@ -4930,17 +4629,25 @@
             btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Đang vào...';
 
             try {
-                await Auth.loginDemo();
+                await Auth.loginGuest();
                 // Success will change screen, no need to revert
             } catch (err) {
                 console.error(err);
                 btn.disabled = false;
                 btn.innerHTML = originalText;
-                showToast('Lỗi đăng nhập demo', 'error');
+                showToast('Lỗi bắt đầu dùng thử', 'error');
             }
         });
 
-        $('#btn-logout').addEventListener('click', () => Auth.logout());
+        $('#btn-logout')?.addEventListener('click', () => Auth.logout());
+
+        document.addEventListener('click', (e) => {
+            const logoutBtn = e.target.closest('#btn-logout, .btn-logout, .logout-btn, [data-action="logout"], .user-menu__panel button, .user-menu__panel a, .user-menu__panel [data-action="logout"]');
+            if (logoutBtn) {
+                e.preventDefault();
+                Auth.logout();
+            }
+        });
 
         // Theme toggle
         $('#btn-theme-toggle')?.addEventListener('click', () => Theme.toggle());
@@ -5117,13 +4824,23 @@
         $('#btn-history-back').addEventListener('click', () => showScreen('home-screen'));
 
         // Mistakes
-        $('#btn-mistakes').addEventListener('click', () => {
-            MistakesUI.render();
-            showScreen('mistakes-screen');
-        });
-        $('#btn-mistakes-back').addEventListener('click', () => showScreen('home-screen'));
+                $('#btn-mistakes').addEventListener('click', () => {
+                    MistakesUI.render();
+                    showScreen('mistakes-screen');
+                });
+                $('#btn-mistakes-back').addEventListener('click', () => showScreen('home-screen'));
 
-        // Keyboard shortcuts
+                // Subscription
+                const openSubScreen = () => {
+                    SubscriptionUI.init();
+                    SubscriptionUI.loadSubscriptionData();
+                    showScreen('subscription-screen');
+                };
+                $('#btn-subscription')?.addEventListener('click', openSubScreen);
+                $('#credit-badge')?.addEventListener('click', openSubScreen);
+                $('#btn-back-subscription')?.addEventListener('click', () => showScreen('home-screen'));
+
+                // Keyboard shortcuts
         document.addEventListener('keydown', (e) => {
             if (!$('#focus-overlay').classList.contains('hidden') && e.key === 'Escape') {
                 $('#focus-overlay').classList.add('hidden');
@@ -5154,8 +4871,10 @@
         });
 
         Theme.init();
-        AdminUI.init();
-        initEventHandlers();
+                if (!import.meta.env?.PROD) {
+                    AdminUI.init();
+                }
+                initEventHandlers();
         await Auth.init();
 
         // Only show login screen if no session was restored
@@ -5173,7 +4892,6 @@
         init();
     }
 })();
-
 
 
 

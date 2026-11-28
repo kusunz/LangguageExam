@@ -1,3 +1,4 @@
+// force vercel rebuild
 try {
     const app = require('../server/server.js');
     module.exports = app;
@@ -6,8 +7,7 @@ try {
     module.exports = (req, res) => {
         res.status(500).json({
             error: 'Server Boot Failed',
-            message: error.message,
-            stack: error.stack
+            message: process.env.NODE_ENV === 'production' ? 'Internal server boot error' : error.message
         });
     };
 }

@@ -1,3 +1,12 @@
+
+function toUserUuid(userId) {
+  if (typeof userId === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(userId)) {
+    return userId;
+  }
+  const hash = crypto.createHash("sha256").update(String(userId || "anonymous-user")).digest("hex");
+  return hash.slice(0, 8) + "-" + hash.slice(8, 12) + "-4" + hash.slice(13, 16) + "-8" + hash.slice(17, 20) + "-" + hash.slice(20, 32);
+}
+
 /**
  * Language Exam Practice Server
  * Express server with Privy auth, LLM proxy, and user data storage
@@ -7,20 +16,26 @@ require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const rateLimit = require('express-rate-limit');
+const IS_TEST_ENV = process.env.NODE_ENV === 'test' || process.env.VITEST === 'true';
 const fs = require('fs').promises;
 const path = require('path');
 const crypto = require('crypto');
-const { createRemoteJWKSet, jwtVerify, SignJWT } = require('jose');
+const { jwtVerify } = require('jose');
 const db = require('./db');
+const credits = require('./credits');
 const {
   buildProviderStages,
   createTemporaryUnavailableError,
+  createRouterError,
   getTemporaryUnavailablePayload,
   isTemporaryUnavailableError,
   runJsonTask
 } = require('./providers/llm-router');
 const { callOpenRouter } = require('./providers/openrouter');
+const { callNIM } = require('./providers/nim');
+const { callNineRouterMultiKey, getPoolStats } = require('./providers/ninerouter-pool');
 const { callGeminiText } = require('./providers/gemini');
+const { verifyAndPatchMondai } = require('./providers/language-guard');
 const {
   runEmbeddingBackfill
 } = require('./providers/embeddings');
@@ -42,6 +57,7 @@ const {
   PASSAGE_LENGTH_TARGETS,
   TYPE_TITLES
 } = require('./jlpt_config');
+const { getExamConfig } = require('./jlpt_config');
 const { createClient } = require('@deepgram/sdk');
 
 // DB availability is now checked via db.initDb() at usage points
@@ -53,18 +69,96 @@ const GENERATE_MAX_TOKENS = Math.max(
   4096,
   Number.parseInt(process.env.LLM_GENERATE_MAX_TOKENS || '16384', 10)
 );
-const PRIVY_APP_ID = process.env.PRIVY_APP_ID;
-const IS_DEMO_MODE = !PRIVY_APP_ID || PRIVY_APP_ID === 'demo-app-id' || PRIVY_APP_ID === '';
-let privyJWKS = null;
-const DEMO_SESSION_HEADER = 'x-demo-session-id';
-const DEMO_USER_PREFIX = 'demo:';
-const DEMO_ACCESS_ISSUER = 'language-exam-demo';
-const DEMO_ACCESS_AUDIENCE = 'language-exam-demo-access';
-const DEMO_ACCESS_SECRET = Buffer.from(
-  process.env.DEMO_AUTH_SECRET || process.env.PRIVY_APP_SECRET || process.env.WARMUP_SECRET || crypto.randomBytes(32).toString('hex'),
-  'utf8'
-);
-let lastDemoCleanupAt = 0;
+function normalizeDasunPublicBaseUrl(value) {
+  const parsed = new URL(value || 'https://dasun.app');
+  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('PUBLIC_BASE_URL must be an absolute HTTP(S) origin without credentials, query, or fragment.');
+  }
+  if (process.env.NODE_ENV === 'production' && parsed.protocol !== 'https:') {
+    throw new Error('PUBLIC_BASE_URL must use HTTPS in production.');
+  }
+  return parsed.origin;
+}
+
+const DASUN_PUBLIC_BASE_URL = normalizeDasunPublicBaseUrl(process.env.PUBLIC_BASE_URL);
+const dasunUrl = (path) => new URL(path, DASUN_PUBLIC_BASE_URL).toString();
+const SESSION_INTROSPECT_URL = dasunUrl('/api/internal/session/introspect');
+const OAUTH_TOKEN_URL = dasunUrl('/oauth/token');
+const OAUTH_CLIENT_ID = process.env.OAUTH_CLIENT_ID || 'japanesePractice';
+const OAUTH_SERVICE_TOKEN = process.env.OAUTH_SERVICE_TOKEN || process.env.INTERNAL_SERVICE_TOKEN || process.env.DASHBOARD_SERVICE_TOKEN || '';
+const OAUTH_REDIRECT_URI = process.env.OAUTH_REDIRECT_URI || '';
+const LOCAL_SESSION_COOKIE = process.env.LOCAL_SESSION_COOKIE || 'jp_session';
+const LOCAL_SESSION_SECURE = process.env.LOCAL_SESSION_SECURE === 'true' || process.env.NODE_ENV === 'production';
+const LOCAL_SESSION_MAX_AGE_SECONDS = Math.max(60, Number.parseInt(process.env.LOCAL_SESSION_MAX_AGE_SECONDS || '604800', 10));
+const LOCAL_SESSION_LIFETIME_DAYS = Math.max(1, Math.ceil(LOCAL_SESSION_MAX_AGE_SECONDS / 86400));
+const GUEST_RETENTION_DAYS = Math.max(1, Number.parseInt(process.env.GUEST_RETENTION_DAYS || '7', 10));
+const GUEST_USER_PREFIX = 'guest:';
+const DASUN_JWT_ISSUER = process.env.DASUN_JWT_ISSUER || DASUN_PUBLIC_BASE_URL;
+const DASUN_JWT_PUBLIC_KEY = process.env.DASUN_JWT_PUBLIC_KEY || '';
+let dasunJwtKey = null;
+let lastGuestCleanupAt = 0;
+const OAUTH_FLOW_COOKIE = process.env.OAUTH_FLOW_COOKIE || 'jp_oauth_flow';
+const OAUTH_FLOW_SECRET = Buffer.from(process.env.APP_SESSION_SECRET || '', 'utf8');
+
+function signOauthFlow(payload) {
+  if (OAUTH_FLOW_SECRET.length < 32) throw new Error('APP_SESSION_SECRET must be at least 32 characters.');
+  const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const signature = crypto.createHmac('sha256', OAUTH_FLOW_SECRET).update(encoded).digest('base64url');
+  return `${encoded}.${signature}`;
+}
+
+function verifyOauthFlow(value) {
+  if (!value || OAUTH_FLOW_SECRET.length < 32) return null;
+  const [encoded, signature] = String(value).split('.');
+  if (!encoded || !signature) return null;
+  const expected = crypto.createHmac('sha256', OAUTH_FLOW_SECRET).update(encoded).digest('base64url');
+  const left = Buffer.from(signature); const right = Buffer.from(expected);
+  if (left.length !== right.length || !crypto.timingSafeEqual(left, right)) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    if (!payload.expiresAt || payload.expiresAt < Date.now()) return null;
+    return payload;
+  } catch { return null; }
+}
+
+function requestOrigin(req) {
+  const host = String(req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim();
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+  return `${proto}://${host}`;
+}
+
+function oauthRedirectUri(req) {
+  if (OAUTH_REDIRECT_URI) return OAUTH_REDIRECT_URI.trim();
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('OAUTH_REDIRECT_URI must be configured in production.');
+  }
+  return `${requestOrigin(req)}/api/auth/callback`;
+}
+function safeLocalReturnTo(value) { return typeof value === 'string' && value.startsWith('/') && !value.startsWith('//') ? value : '/'; }
+
+async function getDasunJwtKey() {
+  if (!DASUN_JWT_PUBLIC_KEY) return null;
+  if (!dasunJwtKey) {
+    const { importSPKI } = require('jose');
+    dasunJwtKey = await importSPKI(DASUN_JWT_PUBLIC_KEY, 'RS256');
+  }
+  return dasunJwtKey;
+}
+
+async function verifyDasunJwt(token) {
+  try {
+    const key = await getDasunJwtKey();
+    if (!key) return null;
+    const { jwtVerify } = require('jose');
+    const { payload } = await jwtVerify(token, key, {
+      issuer: DASUN_JWT_ISSUER,
+      audience: OAUTH_CLIENT_ID,
+    });
+    return payload;
+  } catch (err) {
+    return null;
+  }
+}
 const LOCALHOST_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
 const CORS_ALLOWED_ORIGINS = new Set(
   [process.env.CORS_ORIGIN, process.env.CORS_ORIGINS]
@@ -84,8 +178,8 @@ const CONTENT_SECURITY_POLICY = [
   "font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com data:",
   "img-src 'self' data: blob:",
   "media-src 'self' blob: data:",
-  "connect-src 'self' https://auth.privy.io",
-  "frame-src 'self' https://auth.privy.io"
+  "connect-src 'self' https://dasun.app https://sso.dasun.app",
+  "frame-src 'self' https://dasun.app https://sso.dasun.app"
 ].join('; ');
 
 function getRequestOriginCandidates(req) {
@@ -116,7 +210,8 @@ function resolveCorsOptions(req, callback) {
   callback(null, {
     origin: allowOrigin ? (requestOrigin || true) : false,
     methods: ['GET', 'HEAD', 'POST', 'PUT', 'OPTIONS'],
-    allowedHeaders: ['Accept', 'Authorization', 'Content-Type', DEMO_SESSION_HEADER, 'x-warmup-secret'],
+    credentials: true,
+    allowedHeaders: ['Accept', 'Authorization', 'Content-Type', 'x-warmup-secret'],
     maxAge: 600,
     optionsSuccessStatus: 204
   });
@@ -147,6 +242,11 @@ app.set('trust proxy', 1);
 app.use(cors(resolveCorsOptions));
 app.use(applySecurityHeaders);
 app.use(express.json({ limit: '10mb' }));
+
+// Latency logging middleware
+const { latencyLogger } = require('./middleware/latency-logger.js');
+app.use(latencyLogger({ logSlowThreshold: 1000, sampleRate: 1.0 }));
+
 // JSON Parse Error Handler
 app.use((err, req, res, next) => {
   if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
@@ -160,14 +260,48 @@ app.use(express.static(path.join(__dirname, '../web')));
 
 // Rate limiting
 const limiter = rateLimit({
+    skip: () => IS_TEST_ENV,
   windowMs: 15 * 60 * 1000,
-  max: 100,
-  message: { error: 'Too many requests, please try again later.' }
+  max: Number.parseInt(process.env.RATE_LIMIT_MAX || '100', 10),
+  message: { error: 'Too many requests, please try again later.' },
+  keyGenerator: (req) => req.ip
 });
-app.use('/api/', limiter);
+app.use(limiter);
+// Bounded concurrency for exam/start: protects DB pool and LLM generation from bursts
+const EXAM_START_MAX_CONCURRENT = Math.max(1, Number.parseInt(process.env.EXAM_START_MAX_CONCURRENT || '5', 10));
+let examStartActive = 0;
+const examStartQueue = [];
 
+function examStartGate(req, res, next) {
+  const run = () => {
+    examStartActive += 1;
+    res.on('close', () => {
+      examStartActive -= 1;
+      const waiter = examStartQueue.shift();
+      if (waiter) waiter();
+    });
+    next();
+  };
+  if (examStartActive < EXAM_START_MAX_CONCURRENT) {
+    run();
+  } else {
+    examStartQueue.push(run);
+  }
+}
+
+// Per-user rate limit for exam/start (LLM-heavy endpoint)
+const examStartRateLimiter = rateLimit({
+    skip: () => IS_TEST_ENV,
+  windowMs: Number.parseInt(process.env.EXAM_START_RATE_WINDOW_MS || String(60 * 1000), 10),
+  max: Number.parseInt(process.env.EXAM_START_RATE_MAX || '10', 10),
+  message: { error: 'Too many exam starts, please slow down' },
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => req.user?.userId || req.ip
+});
 // Strict rate limiting for answer verification (prevent brute-force)
 const verifyAnswerLimiter = rateLimit({
+    skip: () => IS_TEST_ENV,
   windowMs: 1000, // 1 second
   max: 5, // 5 requests per second
   message: { error: 'Too many verification requests, slow down' },
@@ -178,6 +312,7 @@ const verifyAnswerLimiter = rateLimit({
 
 // Rate limiting for TTS endpoints (prevent cost runaway)
 const ttsLimiter = rateLimit({
+    skip: () => IS_TEST_ENV,
   windowMs: 60 * 1000, // 1 minute
   max: 10, // 10 TTS requests per minute per user
   message: { error: 'Too many TTS requests, please slow down' },
@@ -205,128 +340,278 @@ function log(level, message, data = null) {
 }
 
 
-function isDemoUserId(userId) {
-  return userId === 'demo-user' || String(userId || '').startsWith(DEMO_USER_PREFIX);
+function isGuestUserId(userId) {
+  return String(userId || '').startsWith(GUEST_USER_PREFIX);
 }
 
-function getDemoUserFromRequest(req) {
-  const providedSessionId = req.get(DEMO_SESSION_HEADER);
-  if (!providedSessionId) {
-    return { userId: 'demo-user', email: 'demo@example.com' };
+async function cleanupExpiredGuestArtifacts(force = false) {
+  if (!force && (Date.now() - lastGuestCleanupAt) < 10 * 60 * 1000) return;
+  lastGuestCleanupAt = Date.now();
+
+  if (!(await db.initDb())) return;
+
+  const expiredGuestUsers = `SELECT DISTINCT user_id FROM sessions WHERE user_id LIKE 'guest:%' AND expires_at <= NOW()`;
+  try {
+    await db.query(`DELETE FROM user_credit_usage WHERE user_id IN (${expiredGuestUsers})`);
+    await db.query(`DELETE FROM user_mondai_history WHERE user_id IN (${expiredGuestUsers})`);
+    await db.query(`DELETE FROM user_published_exam_history WHERE user_id IN (${expiredGuestUsers})`);
+    await db.query(`DELETE FROM exam_instances_cache WHERE user_id IN (${expiredGuestUsers})`);
+    await db.query(`DELETE FROM users WHERE id IN (${expiredGuestUsers})`);
+  } catch (error) {
+    console.warn('[GuestCleanup] Failed:', error.message);
+  }
+}
+
+async function exchangeAuthorizationCode({ code, codeVerifier, state, redirectUri }) {
+  await db.initDb();
+  if (!code) {
+    throw Object.assign(new Error('Code is required'), { statusCode: 400 });
+  }
+  if (!codeVerifier) {
+    throw Object.assign(new Error('Code verifier is required'), { statusCode: 400 });
+  }
+  if (!OAUTH_SERVICE_TOKEN) {
+    throw Object.assign(new Error('Authentication is not configured.'), { statusCode: 503 });
   }
 
-  const rawSessionId = String(providedSessionId).trim();
-  const normalized = rawSessionId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || 'legacy-demo';
-  const suffix = crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 16);
+  try {
+    const response = await fetch(OAUTH_TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        grant_type: 'authorization_code',
+        code,
+        code_verifier: codeVerifier,
+        redirect_uri: redirectUri,
+        client_id: OAUTH_CLIENT_ID,
+          state,
+          service_token: OAUTH_SERVICE_TOKEN
+        })
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      log('WARN', 'OAuth token exchange failed', { status: response.status });
+      throw Object.assign(new Error('Auth Exchange Failed: ' + errorText), { statusCode: response.status });
+    }
+
+    const rawText = await response.text(); let data; try { data = JSON.parse(rawText); } catch(e) { throw new Error('Central returned non-JSON: ' + rawText.slice(0,200)); }
+    if (!data || !data.access_token) {
+      throw Object.assign(new Error('Authentication failed'), { statusCode: 401 });
+    }
+
+    const centralUser = data.central_user || {};
+    if (centralUser && centralUser.id) {
+      try {
+        await db.query(
+          `INSERT INTO users (id, email, last_login_at, created_at)
+           VALUES ($1, $2, NOW(), NOW())
+           ON CONFLICT (id) DO UPDATE SET last_login_at = NOW()`,
+          [centralUser.id, centralUser.display_name || centralUser.primary_identity_label_masked || 'user@example.com']
+        );
+      } catch (dbErr) {
+        log('WARN', 'Failed to upsert user on exchange-code', { error: dbErr.message });
+      }
+    }
+
+    const localSession = await manageSession(centralUser.id || data.sub, null, centralUser.display_name || centralUser.primary_identity_label_masked || '', data.tier || credits.DEFAULT_TIER);
+    return {
+      sessionToken: localSession.token,
+      user: {
+        userId: centralUser.id || data.sub,
+        email: centralUser.display_name || centralUser.primary_identity_label_masked || 'user@example.com',
+        planKey: data.tier || credits.DEFAULT_TIER
+      }
+    };
+  } catch (err) {
+    if (err?.statusCode) throw err;
+    log('ERROR', 'OAuth token exchange exception', { error: err.message });
+    throw Object.assign(new Error('Failed to exchange authentication code'), { statusCode: 500 });
+  }
+}
+
+function setLocalSessionCookie(res, token, maxAgeSeconds = LOCAL_SESSION_MAX_AGE_SECONDS) {
+  appendCookie(res, LOCAL_SESSION_COOKIE, token, {
+    httpOnly: true,
+    secure: LOCAL_SESSION_SECURE,
+    sameSite: 'Lax',
+    path: '/',
+    maxAgeSeconds
+  });
+}
+
+function appendCookie(res, name, value, options = {}) {
+  const parts = [`${encodeURIComponent(name)}=${encodeURIComponent(value)}`];
+  if (options.maxAgeSeconds !== undefined) parts.push(`Max-Age=${Math.max(0, Math.floor(options.maxAgeSeconds))}`);
+  parts.push(`Path=${options.path || '/'}`);
+  if (options.httpOnly) parts.push('HttpOnly');
+  if (options.secure) parts.push('Secure');
+  if (options.sameSite) parts.push(`SameSite=${options.sameSite}`);
+  const existing = res.getHeader('Set-Cookie');
+  const cookies = Array.isArray(existing) ? existing.slice() : existing ? [String(existing)] : [];
+  cookies.push(parts.join('; '));
+  res.setHeader('Set-Cookie', cookies);
+}
+
+function clearCookie(res, name, path) {
+  appendCookie(res, name, '', {
+    maxAgeSeconds: 0,
+    httpOnly: true,
+    secure: LOCAL_SESSION_SECURE,
+    sameSite: 'Lax',
+    path
+  });
+}
+
+async function completeOauthCallback(req, res) {
+  res.set({ 'Cache-Control': 'no-store', Pragma: 'no-cache', 'Referrer-Policy': 'no-referrer' });
+  const code = String(req.query.code || '');
+  const state = String(req.query.state || '');
+  const flow = verifyOauthFlow(parseCookieHeader(req.headers.cookie, OAUTH_FLOW_COOKIE));
+  if (!code || !state || !flow || flow.state !== state) {
+    clearCookie(res, OAUTH_FLOW_COOKIE, '/api/auth');
+    return res.status(401).send('Authentication state is invalid or expired.');
+  }
+
+  try {
+    const result = await exchangeAuthorizationCode({
+      code,
+      codeVerifier: flow.codeVerifier,
+      redirectUri: flow.redirectUri,
+      state
+    });
+    setLocalSessionCookie(res, result.sessionToken);
+    clearCookie(res, OAUTH_FLOW_COOKIE, '/api/auth');
+    return res.redirect(302, safeLocalReturnTo(flow.returnTo));
+  } catch (error) {
+    clearCookie(res, OAUTH_FLOW_COOKIE, '/api/auth');
+    const statusCode = Number(error?.statusCode) || 500;
+    log('ERROR', 'OAuth callback error', { message: error.message, statusCode });
+    return res.status(statusCode).send('Authentication failed. Please try again.');
+  }
+}
+
+// Auth middleware
+function extractUserFromSessionData(sessionData) {
+  let planKey = credits.DEFAULT_TIER;
+  const entitlements = sessionData.entitlements;
+  if (entitlements) {
+    const appPlans = Array.isArray(entitlements.app_plan_keys) ? entitlements.app_plan_keys : [];
+    const globalPlans = Array.isArray(entitlements.global_plan_keys) ? entitlements.global_plan_keys : [];
+    const allPlans = [...appPlans, ...globalPlans];
+    if (allPlans.length > 0) {
+      const paidPlans = allPlans.filter(p => p !== 'free');
+      planKey = paidPlans.length > 0 ? paidPlans[0] : (allPlans.includes('free') ? 'free' : allPlans[0]);
+    }
+  }
+  const user = sessionData.central_user || sessionData.user || {};
   return {
-    userId: `${DEMO_USER_PREFIX}${suffix}`,
-    email: `demo+${suffix}@example.com`
+    userId: user.id,
+    email: user.display_name || user.primary_identity_label_masked || user.email || 'user@example.com',
+    planKey: planKey
   };
 }
 
-async function issueDemoAccessToken(demoUser) {
-  return new SignJWT({
-    mode: 'demo',
-    email: demoUser.email
-  })
-    .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
-    .setSubject(demoUser.userId)
-    .setIssuer(DEMO_ACCESS_ISSUER)
-    .setAudience(DEMO_ACCESS_AUDIENCE)
-    .setIssuedAt()
-    .setExpirationTime('24h')
-    .sign(DEMO_ACCESS_SECRET);
-}
-
-async function verifyDemoAccessToken(token) {
+async function introspectSession(headers) {
   try {
-    const { payload } = await jwtVerify(token, DEMO_ACCESS_SECRET, {
-      issuer: DEMO_ACCESS_ISSUER,
-      audience: DEMO_ACCESS_AUDIENCE
+    const appKey = process.env.INTERNAL_APP_KEY || 'japanesePractice';
+    const serviceToken = process.env.INTERNAL_SERVICE_TOKEN || process.env.OAUTH_SERVICE_TOKEN || process.env.DASHBOARD_SERVICE_TOKEN || '';
+    if (!serviceToken) {
+      log('ERROR', 'Internal service token is not configured');
+      return null;
+    }
+    const response = await fetch(SESSION_INTROSPECT_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-App-Key': appKey,
+        'X-Service-Token': serviceToken,
+        ...headers
+      },
+      body: JSON.stringify({
+        app_key: appKey,
+        requested_path: '/',
+        requested_access_mode: 'required'
+      })
     });
-
-    if (payload?.mode !== 'demo') return null;
-    return payload;
-  } catch (_error) {
+    if (!response.ok) return null;
+    const sessionData = await response.json();
+    if (!sessionData || !sessionData.authenticated) return null;
+    const user = sessionData.central_user || sessionData.user;
+    if (!user || !user.id) return null;
+    return sessionData;
+  } catch (err) {
+    log('ERROR', 'Introspection fetch error', { error: err.message });
     return null;
   }
 }
 
-async function cleanupExpiredDemoArtifacts(force = false) {
-  if (!force && (Date.now() - lastDemoCleanupAt) < 10 * 60 * 1000) return;
-  lastDemoCleanupAt = Date.now();
+function parseCookieHeader(header, name) {
+  const match = String(header || '').match(new RegExp(`(?:^|;\\s*)${name.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')}=([^;]+)`));
+  return match ? decodeURIComponent(match[1]) : null;
+}
 
-  if (!(await db.initDb())) return;
-
+async function resolveLocalSession(req) {
+  const token = parseCookieHeader(req.headers.cookie, LOCAL_SESSION_COOKIE);
+  if (!token) return null;
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
   try {
-    await db.query(`DELETE FROM attempts WHERE (user_id = 'demo-user' OR user_id LIKE 'demo:%') AND started_at < NOW() - INTERVAL '1 day'`);
-    await db.query(`DELETE FROM exam_instances_cache WHERE (user_id = 'demo-user' OR user_id LIKE 'demo:%') AND created_at < NOW() - INTERVAL '1 day'`);
-    await db.query(`DELETE FROM sessions WHERE (user_id = 'demo-user' OR user_id LIKE 'demo:%') AND created_at < NOW() - INTERVAL '1 day'`);
-    await db.query(`DELETE FROM users WHERE (id = 'demo-user' OR id LIKE 'demo:%') AND COALESCE(last_login_at, created_at, NOW()) < NOW() - INTERVAL '1 day'`);
+    const result = await db.query(`
+      SELECT s.id, s.user_id, s.plan_key, u.email, u.nickname
+      FROM sessions s JOIN users u ON u.id = s.user_id
+      WHERE s.token = $1 AND s.expires_at > NOW()
+      LIMIT 1
+    `, [tokenHash]);
+    const row = result.rows[0];
+    if (!row) return null;
+    return { userId: row.user_id, email: row.nickname || row.email || 'user@example.com', planKey: row.plan_key || credits.DEFAULT_TIER, localSessionId: row.id };
   } catch (error) {
-    console.warn('[DemoCleanup] Failed:', error.message);
+    log('WARN', 'Local session lookup failed', { error: error.message });
+    return null;
   }
-}
-async function getPrivyJWKS() {
-  if (!privyJWKS && !IS_DEMO_MODE) {
-    privyJWKS = createRemoteJWKSet(
-      new URL('https://auth.privy.io/api/v1/apps/' + PRIVY_APP_ID + '/jwks.json')
-    );
-  }
-  return privyJWKS;
 }
 
-// Auth middleware
 async function authMiddleware(req, res, next) {
-  // Full demo mode - no auth required at all
-  if (IS_DEMO_MODE) {
-    req.user = getDemoUserFromRequest(req);
+  const localUser = await resolveLocalSession(req);
+  if (localUser) {
+    req.localSessionId = localUser.localSessionId;
+    req.user = localUser;
     return next();
   }
 
   const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const token = authHeader.substring(7);
+    if (DASUN_JWT_PUBLIC_KEY) {
+      const jwtPayload = await verifyDasunJwt(token);
+      if (jwtPayload) {
+        req.user = {
+          userId: String(jwtPayload.sub || ''),
+          email: String(jwtPayload.email || 'user@example.com'),
+          planKey: String(jwtPayload.tier || credits.DEFAULT_TIER)
+        };
+        return next();
+      }
+    }
 
-  // No auth header - reject
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    log('WARN', 'Missing auth header', { path: req.path });
-    return res.status(401).json({ error: 'Missing authorization token' });
+    if (SESSION_INTROSPECT_URL) {
+      const sessionData = await introspectSession({ Authorization: `Bearer ${token}` });
+      if (sessionData) {
+        req.user = extractUserFromSessionData(sessionData);
+        return next();
+      }
+    }
   }
 
-  const token = authHeader.substring(7);
-
-  if (token === 'demo-token') {
-    log('WARN', 'Rejected demo token outside demo mode', { path: req.path });
-    return res.status(401).json({ error: 'Invalid token' });
+  if (SESSION_INTROSPECT_URL && req.headers.cookie) {
+    const sessionData = await introspectSession({ Cookie: req.headers.cookie });
+    if (sessionData) {
+      req.user = extractUserFromSessionData(sessionData);
+      return next();
+    }
   }
 
-  const demoPayload = await verifyDemoAccessToken(token);
-  if (demoPayload) {
-    req.user = {
-      userId: String(demoPayload.sub || 'demo-user'),
-      email: String(demoPayload.email || 'demo@example.com')
-    };
-    return next();
-  }
-
-  // Try Privy verification
-  try {
-    const jwks = await getPrivyJWKS();
-    const { payload } = await jwtVerify(token, jwks, {
-      issuer: 'privy.io',
-      audience: PRIVY_APP_ID
-    });
-
-    // Extract user info from Privy token
-    const userId = crypto.createHash('sha256').update(payload.sub).digest('hex').substring(0, 16);
-    const email = payload.email || payload.sub;
-
-    log('INFO', 'Privy auth success', { userId, email });
-    req.user = { userId, email };
-    next();
-  } catch (err) {
-    log('ERROR', 'Auth error', { error: err.message, tokenLength: token.length });
-    return res.status(401).json({ error: 'Invalid token' });
-  }
+  return res.status(401).json({ error: 'Not authenticated' });
 }
 
 const DEFAULT_MODES = {
@@ -335,7 +620,7 @@ const DEFAULT_MODES = {
   official: { question_scale: 1.0, time_scale: 1.0 }
 };
 
-const DAILY_BANK_LEVELS = ['N5', 'N4', 'N3', 'N2', 'N1'];
+const DAILY_BANK_LEVELS = ['N5', 'N4', 'N3', 'N2', 'N1', 'HSK1', 'HSK2', 'HSK3', 'HSK4', 'HSK5', 'HSK6'];
 const DAILY_BANK_MODES = ['basic', 'standard', 'official'];
 const DAILY_BANK_RETENTION_DAYS = Math.max(
   30,
@@ -353,8 +638,14 @@ const DAILY_BANK_WARM_MAX_GENERATE_TOTAL = Math.max(
   DAILY_BANK_TARGET_PER_BUCKET * 17,
   Number.parseInt(process.env.DAILY_BANK_WARM_MAX_GENERATE_TOTAL || String(DAILY_BANK_TARGET_PER_BUCKET * 17), 10)
 );
-const DAILY_BANK_RUN_ON_STARTUP = String(process.env.DAILY_BANK_RUN_ON_STARTUP || '1') !== '0';
-const DAILY_BANK_ENABLED = String(process.env.DAILY_BANK_ENABLED || '1') !== '0';
+function envFlag(name, fallback = true) {
+  const value = process.env[name];
+  if (value === undefined) return fallback;
+  return !['0', 'false', 'no', 'off'].includes(String(value).trim().toLowerCase());
+}
+
+const DAILY_BANK_RUN_ON_STARTUP = envFlag('DAILY_BANK_RUN_ON_STARTUP');
+const DAILY_BANK_ENABLED = envFlag('DAILY_BANK_ENABLED');
 const DAILY_BANK_SCHEDULE_HOUR = Math.max(
   0,
   Math.min(23, Number.parseInt(process.env.DAILY_BANK_SCHEDULE_HOUR || '0', 10))
@@ -364,23 +655,53 @@ const DAILY_BANK_SCHEDULE_MINUTE = Math.max(
   Math.min(59, Number.parseInt(process.env.DAILY_BANK_SCHEDULE_MINUTE || '5', 10))
 );
 
-const DAILY_BANK_VARIANTS = [
-  { key: 'full', title: 'Full Exam', mondaiIds: null },
-  { key: 'vocab_grammar', title: 'Vocabulary & Grammar', mondaiIds: ['M1', 'M2', 'M3', 'M4', 'M5', 'M6', 'M7'] },
-  { key: 'vocab', title: 'Vocabulary', mondaiIds: ['M1', 'M2', 'M3', 'M4'] },
-  { key: 'grammar', title: 'Grammar', mondaiIds: ['M5', 'M6', 'M7'] },
-  { key: 'reading', title: 'Reading', mondaiIds: ['M8', 'M9', 'M10', 'M11', 'M12'] },
-  { key: 'listening', title: 'Listening', mondaiIds: ['L1', 'L2', 'L3', 'L4', 'L5'] }
-];
+const DAILY_BANK_VARIANTS = {
+  jlpt: [
+    { key: 'full', title: 'Full Exam', mondaiIds: null },
+    { key: 'vocab_grammar', title: 'Vocabulary & Grammar', mondaiIds: ['M1', 'M2', 'M3', 'M4', 'M5', 'M6', 'M7'] },
+    { key: 'vocab', title: 'Vocabulary', mondaiIds: ['M1', 'M2', 'M3', 'M4'] },
+    { key: 'grammar', title: 'Grammar', mondaiIds: ['M5', 'M6', 'M7'] },
+    { key: 'reading', title: 'Reading', mondaiIds: ['M8', 'M9', 'M10', 'M11', 'M12'] },
+    { key: 'listening', title: 'Listening', mondaiIds: ['L1', 'L2', 'L3', 'L4', 'L5'] }
+  ],
+  hsk: [
+    { key: 'full', title: 'Full Exam', mondaiIds: null },
+    { key: 'listening', title: 'Listening', mondaiIds: ['H1', 'H2', 'H3'] },
+    { key: 'reading', title: 'Reading', mondaiIds: ['H4', 'H5', 'H6'] },
+    { key: 'writing', title: 'Writing', mondaiIds: ['H7', 'H8'] }
+  ]
+};
 
-const DAILY_BANK_VARIANT_MAP = new Map(DAILY_BANK_VARIANTS.map((variant) => [variant.key, variant]));
-const DAILY_BANK_EXACT_VARIANT_LOOKUP = new Map(
-  DAILY_BANK_VARIANTS
-    .filter((variant) => Array.isArray(variant.mondaiIds) && variant.mondaiIds.length > 0)
-    .map((variant) => [variant.mondaiIds.slice().sort().join('|'), variant.key])
-);
-const CURRENT_DAY_RARE_BUCKET_WARM_ENABLED = String(process.env.CURRENT_DAY_RARE_BUCKET_WARM_ENABLED || '1') !== '0';
-const CURRENT_DAY_RARE_BUCKET_WARM_ON_STARTUP = String(process.env.CURRENT_DAY_RARE_BUCKET_WARM_ON_STARTUP || '1') !== '0';
+function getExamVariants(examType = 'jlpt') {
+  const key = String(examType || 'jlpt').trim().toLowerCase();
+  return DAILY_BANK_VARIANTS[key] || DAILY_BANK_VARIANTS.jlpt;
+}
+
+function buildVariantMaps(examType) {
+  const variants = getExamVariants(examType);
+  const map = new Map(variants.map((variant) => [variant.key, variant]));
+  const exact = new Map(
+    variants
+      .filter((variant) => Array.isArray(variant.mondaiIds) && variant.mondaiIds.length > 0)
+      .map((variant) => [variant.mondaiIds.slice().sort().join('|'), variant.key]) 
+  );
+  const fullIds = normalizeMondaiIdList(
+    variants.flatMap((variant) => Array.isArray(variant.mondaiIds) ? variant.mondaiIds : []),
+    64
+  );
+  return { variants, map, exact, fullIds };
+}
+
+const DAILY_BANK_VARIANT_MAP_CACHE = new Map();
+function getVariantMaps(examType = 'jlpt') {
+  const key = String(examType || 'jlpt').trim().toLowerCase();
+  if (DAILY_BANK_VARIANT_MAP_CACHE.has(key)) return DAILY_BANK_VARIANT_MAP_CACHE.get(key);
+  const built = buildVariantMaps(key);
+  DAILY_BANK_VARIANT_MAP_CACHE.set(key, built);
+  return built;
+}
+const CURRENT_DAY_RARE_BUCKET_WARM_ENABLED = envFlag('CURRENT_DAY_RARE_BUCKET_WARM_ENABLED');
+const CURRENT_DAY_RARE_BUCKET_WARM_ON_STARTUP = envFlag('CURRENT_DAY_RARE_BUCKET_WARM_ON_STARTUP');
 const CURRENT_DAY_RARE_BUCKET_WARM_TARGET_PER_BUCKET = Math.max(
   1,
   Number.parseInt(process.env.CURRENT_DAY_RARE_BUCKET_WARM_TARGET_PER_BUCKET || '3', 10)
@@ -405,31 +726,148 @@ const dailyBankRuntimeState = {
 // Get public config (no auth required)
 app.get('/api/config', (req, res) => {
   res.json({
-    privyAppId: process.env.PRIVY_APP_ID || 'demo-app-id',
-    privyClientId: process.env.PRIVY_CLIENT_ID || process.env.PRIVY_APP_ID || 'demo-app-id'
+    dasunPublicBaseUrl: DASUN_PUBLIC_BASE_URL,
+    guestMode: true
   });
 });
 
-app.post('/api/demo-login', async (req, res) => {
+app.get('/api/auth/start', (req, res) => {
+  res.set({ 'Cache-Control': 'no-store', Pragma: 'no-cache', 'Referrer-Policy': 'no-referrer' });
   try {
-    const demoUser = getDemoUserFromRequest(req);
-    const token = await issueDemoAccessToken(demoUser);
-    res.json({
-      success: true,
-      email: demoUser.email,
-      token,
-      isDemo: true
+    const codeVerifier = crypto.randomBytes(32).toString('base64url');
+    const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+    const state = crypto.randomUUID();
+    const redirectUri = oauthRedirectUri(req);
+    const returnTo = safeLocalReturnTo(req.query.return_to);
+    const flow = signOauthFlow({ codeVerifier, state, redirectUri, returnTo, expiresAt: Date.now() + 10 * 60 * 1000 });
+    appendCookie(res, OAUTH_FLOW_COOKIE, flow, {
+      httpOnly: true,
+      secure: LOCAL_SESSION_SECURE,
+      sameSite: 'Lax',
+      path: '/api/auth',
+      maxAgeSeconds: 10 * 60
     });
+    const authorizeUrl = new URL(dasunUrl('/oauth/authorize'));
+    authorizeUrl.searchParams.set('client_id', OAUTH_CLIENT_ID);
+    authorizeUrl.searchParams.set('redirect_uri', redirectUri);
+    authorizeUrl.searchParams.set('response_type', 'code');
+    authorizeUrl.searchParams.set('code_challenge', codeChallenge);
+    authorizeUrl.searchParams.set('code_challenge_method', 'S256');
+    authorizeUrl.searchParams.set('state', state);
+    return res.redirect(302, authorizeUrl.toString());
   } catch (error) {
-    console.error('Demo login error:', error);
-    res.status(500).json({ error: 'Failed to create demo session' });
+    return res.status(500).json({ error: 'Authentication is not configured.' });
+  }
+});
+
+app.get('/api/auth/callback', completeOauthCallback);
+
+// Latency metrics endpoint
+app.get('/api/latency-metrics', (req, res) => {
+  const metrics = global.latencyMetrics || {
+    totalRequests: 0,
+    totalLatencyMs: 0,
+    slowRequests: 0,
+    byEndpoint: {}
+  };
+  
+  const avgLatency = metrics.totalRequests > 0 
+    ? (metrics.totalLatencyMs / metrics.totalRequests).toFixed(2)
+    : 0;
+  
+  res.json({
+    totalRequests: metrics.totalRequests,
+    avgLatencyMs: avgLatency,
+    slowRequests: metrics.slowRequests,
+    slowRequestRate: metrics.totalRequests > 0 
+      ? ((metrics.slowRequests / metrics.totalRequests) * 100).toFixed(2) + '%'
+      : '0%',
+    byEndpoint: Object.entries(metrics.byEndpoint).map(([endpoint, data]) => ({
+      endpoint,
+      count: data.count,
+      avgLatencyMs: (data.totalLatencyMs / data.count).toFixed(2),
+      maxLatencyMs: data.maxLatencyMs.toFixed(2)
+    }))
+  });
+});
+
+function rejectLegacyCodeExchange(_req, res) {
+  return res.status(410).json({ error: 'SSO_HANDOFF_DEPRECATED' });
+}
+
+app.post('/api/auth/exchange-code', rejectLegacyCodeExchange);
+app.post('/auth/exchange-code', rejectLegacyCodeExchange);
+
+app.post('/api/auth/guest', async (_req, res) => {
+  try {
+    if (!(await db.initDb())) {
+      return res.status(503).json({ error: 'GUEST_AUTH_UNAVAILABLE', message: 'Guest access is temporarily unavailable.' });
+    }
+
+    await cleanupExpiredGuestArtifacts();
+    const guestId = crypto.randomUUID();
+    const userId = `${GUEST_USER_PREFIX}${guestId}`;
+    const email = `guest+${guestId}@localhost`;
+    const session = await manageSession(userId, null, email, 'guest', GUEST_RETENTION_DAYS);
+    setLocalSessionCookie(res, session.token, GUEST_RETENTION_DAYS * 86400);
+    return res.status(201).json({ success: true, email, isGuest: true });
+  } catch (error) {
+    console.error('Guest login error:', error);
+    return res.status(500).json({ error: 'GUEST_AUTH_FAILED', message: 'Unable to start guest access.' });
   }
 });
 
 // Get current user info
 app.post('/api/me', authMiddleware, (req, res) => {
-  res.json({ userId: req.user.userId, email: req.user.email });
+  res.json({ userId: req.user.userId, email: req.user.email, planKey: req.user.planKey, isGuest: isGuestUserId(req.user.userId) });
 });
+
+// Logout endpoint clears the local session cookie and server-side session.
+app.post('/api/logout', async (req, res) => {
+  const token = parseCookieHeader(req.headers.cookie, LOCAL_SESSION_COOKIE);
+  if (token) {
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    await db.query('DELETE FROM sessions WHERE token = $1', [tokenHash]).catch(() => undefined);
+  }
+  clearCookie(res, LOCAL_SESSION_COOKIE, '/');
+  res.json({ success: true, message: 'Logged out successfully' });
+});
+
+  // GET /api/usage - returns daily credit quota for current user
+  app.get('/api/usage', authMiddleware, async (req, res) => {
+    try {
+      const userId = req.user.userId;
+      const usageData = await credits.getUserUsage(db, userId);
+      
+      if (!usageData) {
+        return res.json({
+          planKey: req.user.planKey || 'free',
+          dailyLimit: 0,
+          used: 0,
+          remaining: 0,
+          purchased: 0
+        });
+      }
+
+      const activeEntitlements = Array.isArray(usageData?.entitlements) ? usageData.entitlements : [];
+      const hasPro = activeEntitlements.some(e => e === 'pro' || e === 'plan:pro');
+      const hasPlus = activeEntitlements.some(e => e === 'plus' || e === 'plan:plus');
+      const effectivePlan = hasPro ? 'pro' : hasPlus ? 'plus' : (req.user.planKey || 'free');
+
+      res.json({
+        planKey: effectivePlan,
+        dailyLimit: usageData.daily_quota_allowance,
+        used: usageData.daily_quota_consumed,
+        remaining: usageData.daily_quota_remaining,
+        purchased: usageData.shared_purchased_credit_balance,
+        entitlements: usageData.entitlements || []
+      });
+    } catch (e) {
+      console.error('[Usage API] error:', e);
+      res.status(500).json({ error: 'FAILED_TO_FETCH_USAGE', message: e.message });
+    }
+  });
+
 
 // ============ DB Helper Functions ============
 
@@ -899,13 +1337,12 @@ async function loadUserData(userId, email) {
     throw new Error('Database unavailable. Please check connection.');
   }
 
-  // Standard Demo Mode (when DB is available but user is demo)
-  if (IS_DEMO_MODE || isDemoUserId(userId)) {
+  if (isGuestUserId(userId)) {
     return normalizeUserDataShape({
       history: [],
       mistakeBook: [],
       weakTags: [],
-      nickname: 'Demo User',
+      nickname: 'Guest',
       settings: {},
       learningProfile: {}
     });
@@ -960,8 +1397,8 @@ async function saveUserData(userId, data, options = {}) {
     return { ok: false, persisted: false, reason: 'db_unavailable' };
   }
 
-  if (IS_DEMO_MODE || isDemoUserId(userId)) {
-    return { ok: true, persisted: false, reason: 'demo_user' };
+  if (isGuestUserId(userId)) {
+    return { ok: true, persisted: false, reason: 'guest_user' };
   }
 
   // Filter out heavy objects like ttsCache to prevent DB bloat
@@ -1065,7 +1502,7 @@ async function getExamInstanceAccess(userId, instanceKey) {
     attemptStatus: attempt.rows[0]?.status || null
   };
 }
-async function manageSession(userId, existingSessionId, email = '') {
+async function manageSession(userId, existingSessionId, email = '', planKey = credits.DEFAULT_TIER, expiresInDays = LOCAL_SESSION_LIFETIME_DAYS) {
   try {
     // Use transaction to ensure atomicity
     await db.query('BEGIN');
@@ -1084,12 +1521,11 @@ async function manageSession(userId, existingSessionId, email = '') {
     const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(existingSessionId);
 
     if (existingSessionId && isUUID) {
-      const res = await db.query('SELECT id FROM sessions WHERE id = $1 AND user_id = $2', [existingSessionId, userId]);
+      const res = await db.query('SELECT id, token FROM sessions WHERE id = $1 AND user_id = $2', [existingSessionId, userId]);
       if (res.rows.length > 0) {
-        // Refresh expiry (extend by 7 days)
-        await db.query("UPDATE sessions SET expires_at = NOW() + INTERVAL '7 days' WHERE id = $1", [existingSessionId]);
+        await db.query("UPDATE sessions SET expires_at = NOW() + ($2 * INTERVAL '1 day') WHERE id = $1", [existingSessionId, expiresInDays]);
         await db.query('COMMIT');
-        return existingSessionId;
+        return { id: res.rows[0].id, token: null };
       }
     }
 
@@ -1097,14 +1533,16 @@ async function manageSession(userId, existingSessionId, email = '') {
     await db.query('DELETE FROM sessions WHERE user_id = $1', [userId]);
 
     // 4. Create new session
+    const sessionToken = crypto.randomBytes(32).toString('base64url');
+    const sessionTokenHash = crypto.createHash('sha256').update(sessionToken).digest('hex');
     const newSessionRes = await db.query(`
-      INSERT INTO sessions (user_id, token, expires_at)
-      VALUES ($1, 'valid', NOW() + INTERVAL '7 days')
-      RETURNING id
-    `, [userId]);
+      INSERT INTO sessions (user_id, token, plan_key, expires_at)
+      VALUES ($1, $2, $3, NOW() + ($4 * INTERVAL '1 day'))
+      RETURNING id, token
+    `, [userId, sessionTokenHash, planKey, expiresInDays]);
 
     await db.query('COMMIT');
-    return newSessionRes.rows[0].id;
+    return { id: newSessionRes.rows[0].id, token: sessionToken };
   } catch (err) {
     await db.query('ROLLBACK').catch(() => { });
     console.error('manageSession error:', err.code || 'UNKNOWN', err.message);
@@ -1120,15 +1558,15 @@ app.post('/api/user-data', authMiddleware, async (req, res) => {
     // Check DB status
     const dbOk = await db.initDb();
 
-    if (dbOk && isDemoUserId(req.user.userId)) {
-      await cleanupExpiredDemoArtifacts();
+    if (dbOk && isGuestUserId(req.user.userId)) {
+      await cleanupExpiredGuestArtifacts();
     }
 
-    // Manage Session (only if DB available and not demo user)
+    // Guest sessions are created once by /api/auth/guest and do not slide on data access.
     let activeSessionId = null;
-    if (dbOk && !isDemoUserId(req.user.userId)) {
+    if (dbOk && !isGuestUserId(req.user.userId)) {
       try {
-        activeSessionId = await manageSession(req.user.userId, sessionId, req.user.email);
+        activeSessionId = (await manageSession(req.user.userId, sessionId || req.localSessionId, req.user.email)).id;
       } catch (e) {
         console.error('Session management failed:', e.message, e.code || '', e.detail || '');
         // Continue without session if DB fails momentarily
@@ -1138,8 +1576,8 @@ app.post('/api/user-data', authMiddleware, async (req, res) => {
     // Load Data
     const data = await loadUserData(req.user.userId, req.user.email);
 
-    // Update last login (only if DB available and not demo)
-    if (dbOk && !isDemoUserId(req.user.userId)) {
+    // Update last login for persisted accounts only.
+    if (dbOk && !isGuestUserId(req.user.userId)) {
       try {
         await db.query('UPDATE users SET last_login_at = NOW() WHERE id = $1', [req.user.userId]);
       } catch (e) {
@@ -1179,12 +1617,12 @@ app.put('/api/user-data', authMiddleware, async (req, res) => {
       learningProfile: mergePersistedLearningProfile(currentData.learningProfile, req.body?.learningProfile)
     };
     const saveResult = await saveUserData(req.user.userId, newData, {
-      requirePersistence: !IS_DEMO_MODE && !isDemoUserId(req.user.userId)
+      requirePersistence: !isGuestUserId(req.user.userId)
     });
     res.json({
       success: true,
       persisted: Boolean(saveResult?.persisted),
-      storage: saveResult?.reason === 'demo_user' ? 'client-local' : 'database'
+      storage: saveResult?.reason === 'guest_user' ? 'client-local' : 'database'
     });
   } catch (err) {
     console.error('Save user data error:', err);
@@ -1203,7 +1641,7 @@ app.post('/api/notebook', authMiddleware, async (req, res) => {
     const { question, note, tags, action } = req.body;
     const userId = req.user.userId;
 
-    if (IS_DEMO_MODE || isDemoUserId(userId)) return res.json({ success: true, demo: true });
+    if (isGuestUserId(userId)) return res.json({ success: true, guest: true });
 
     // 1. Ensure question exists in questions bank
     const hash = generateQuestionHash(question);
@@ -1243,7 +1681,7 @@ app.post('/api/notebook', authMiddleware, async (req, res) => {
 app.get('/api/notebook', authMiddleware, async (req, res) => {
   try {
     const userId = req.user.userId;
-    if (IS_DEMO_MODE || isDemoUserId(userId)) return res.json({ items: [] });
+    if (isGuestUserId(userId)) return res.json({ items: [] });
 
     const result = await db.query(`
       SELECT n.*, q.content, q.hash
@@ -1568,6 +2006,107 @@ function buildPromptExamSpecFromBlueprint(blueprint) {
   };
 }
 
+const MONDAI_GENERATION_CHUNK_SIZE = 3;
+
+function chunkMondaiBatch(entries, size) {
+  const chunks = [];
+  const chunkSize = Math.max(1, Math.min(MONDAI_GENERATION_CHUNK_SIZE, Number.parseInt(size, 10) || 1));
+  for (let i = 0; i < entries.length; i += chunkSize) {
+    chunks.push(entries.slice(i, i + chunkSize));
+  }
+  return chunks;
+}
+
+async function generateOneMondaiChunk({ chunkEntries, promptGroup, startMondaiIndex, examSpec, mode, learnerHints, batchIndex, totalBatches }) {
+  const mondaiBatch = chunkEntries.map((entry) => entry.mondaiDef);
+  const prompt = buildMondaiChunkPrompt(
+    examSpec,
+    mode,
+    promptGroup,
+    startMondaiIndex,
+    mondaiBatch,
+    startMondaiIndex,
+    [],
+    learnerHints
+  );
+  const validateMondaiChunkResult = buildMondaiChunkValidator(mondaiBatch, examSpec, mode);
+  const generationRunConfig = getMondaiGenerationRunConfig(mondaiBatch);
+
+  const generation = await runJsonTask({
+    task: 'generate',
+    prompt,
+    validateResult: validateMondaiChunkResult,
+    buildRepairPrompt: (context) => buildMondaiChunkRepairPrompt({
+      ...context,
+      examSpec,
+      mode,
+      mondaiBatch
+    }),
+    maxTokens: GENERATE_MAX_TOKENS,
+    temperature: generationRunConfig.temperature,
+    preferredProviders: generationRunConfig.preferredProviders,
+    preferredStageNames: generationRunConfig.preferredStageNames
+  });
+
+  const mondaiListRaw = Array.isArray(generation?.result?.mondai) ? generation.result.mondai : [];
+  if (mondaiListRaw.length === 0) {
+    throw createTemporaryUnavailableError(new Error(`Chunk ${batchIndex + 1}/${totalBatches} returned no mondai`));
+  }
+
+  const targetLanguage = (examSpec.language || 'ja-JP').split('-')[0].toUpperCase();
+  const mondaiSchema = {
+    type: 'array',
+    items: {
+      type: 'object',
+      required: ['mondai_id', 'question', 'options', 'correctAnswer', 'explanation', 'level', 'type'],
+      properties: {
+        mondai_id: { type: 'string' },
+        question: { type: 'string' },
+        options: { type: 'array', items: { type: 'string' }, maxItems: 4, minItems: 4 },
+        correctAnswer: { type: 'integer', minimum: 0, maximum: 3 },
+        explanation: { type: 'string' },
+        level: { type: 'string' },
+        type: { type: 'string' },
+      },
+    },
+  };
+  const guardResult = await verifyAndPatchMondai({
+    mondaiList: mondaiListRaw,
+    targetLanguage,
+    schema: mondaiSchema,
+    model: process.env.NINEROUTER_MODEL_REPAIR_PRIMARY || process.env.NINEROUTER_MODEL_GENERATE_PRIMARY || null,
+    maxLoops: 3,
+  });
+  if (!guardResult.success) {
+    const error = new Error(
+      `Language guard failed for chunk ${batchIndex + 1}/${totalBatches} after ${guardResult.loops} loops: ${guardResult.error}`
+    );
+    error.code = 'language_guard_failed';
+    error.status = 502;
+    error.retryable = true;
+    error.languageGuard = {
+      loops: guardResult.loops,
+      error: guardResult.error,
+      issues: guardResult.issues || []
+    };
+    throw error;
+  }
+  console.log(`[LanguageGuard] Chunk ${batchIndex + 1}/${totalBatches} passed after ${guardResult.loops} loops. Provider: ${guardResult.provider}. ${guardResult.guardSummary || ''}`);
+  return {
+    chunkEntries,
+    mondaiList: guardResult.output,
+    meta: {
+      ...generation.meta,
+      languageGuard: {
+        passed: true,
+        loops: guardResult.loops,
+        provider: guardResult.provider,
+        summary: guardResult.guardSummary || null
+      }
+    }
+  };
+}
+
 async function generateMondaiForSlotBatch(params) {
   const {
     examSpec,
@@ -1588,53 +2127,41 @@ async function generateMondaiForSlotBatch(params) {
       mondai: group?.mondai_slots || batchEntries.map((entry) => entry.slot)
     };
   const startMondaiIndex = batchEntries[0]?.slot?.slot_ordinal || 0;
-  const mondaiBatch = batchEntries.map((entry) => entry.mondaiDef);
-  const validateMondaiChunkResult = buildMondaiChunkValidator(mondaiBatch, examSpec, mode);
 
-  const prompt = buildMondaiChunkPrompt(
-    examSpec,
-    mode,
-    promptGroup,
-    0,
-    mondaiBatch,
-    startMondaiIndex,
-    [],
-    learnerHints
-  );
+  const chunks = chunkMondaiBatch(batchEntries, MONDAI_GENERATION_CHUNK_SIZE);
+  const totalBatches = chunks.length;
 
-  const generationRunConfig = getMondaiGenerationRunConfig(mondaiBatch);
-  const generation = await runJsonTask({
-    task: 'generate',
-    prompt,
-    validateResult: validateMondaiChunkResult,
-    buildRepairPrompt: (context) => buildMondaiChunkRepairPrompt({
-      ...context,
+  const chunkResults = await Promise.all(chunks.map((chunkEntries, index) =>
+    generateOneMondaiChunk({
+      chunkEntries,
+      promptGroup,
+      startMondaiIndex: startMondaiIndex + index * MONDAI_GENERATION_CHUNK_SIZE,
       examSpec,
       mode,
-      mondaiBatch
-    }),
-    maxTokens: GENERATE_MAX_TOKENS,
-    temperature: generationRunConfig.temperature,
-    preferredProviders: generationRunConfig.preferredProviders,
-    preferredStageNames: generationRunConfig.preferredStageNames
-  });
+      learnerHints,
+      batchIndex: index,
+      totalBatches
+    })
+  ));
 
-  const mondaiList = Array.isArray(generation?.result?.mondai) ? generation.result.mondai : [];
-  if (mondaiList.length === 0) {
-    throw createTemporaryUnavailableError(new Error('Batch generation returned no mondai'));
+  const unusedMondai = [];
+  for (const { mondaiList, meta } of chunkResults) {
+    for (const mondai of mondaiList) {
+      unusedMondai.push({ mondai, meta });
+    }
   }
 
-  const unusedMondai = mondaiList.slice();
   const generatedAssignments = [];
 
   for (const entry of batchEntries) {
     const expectedMondaiId = String(entry?.mondaiDef?.mondai_id || '').toUpperCase();
-    let matchIndex = unusedMondai.findIndex((mondai) =>
-      String(mondai?.mondai_id || '').toUpperCase() === expectedMondaiId
+    let matchIndex = unusedMondai.findIndex((item) =>
+      String(item?.mondai?.mondai_id || '').toUpperCase() === expectedMondaiId
     );
     if (matchIndex === -1) matchIndex = 0;
 
-    const mondai = unusedMondai.splice(matchIndex, 1)[0];
+    const matched = unusedMondai.splice(matchIndex, 1)[0];
+    const mondai = matched?.mondai;
     if (!mondai) continue;
 
     mondai.mondai_id = entry.mondaiDef.mondai_id;
@@ -1665,8 +2192,9 @@ async function generateMondaiForSlotBatch(params) {
       JSON.stringify({
         mode,
         generated_at: new Date().toISOString(),
-        llm_provider: formatLlmProviderLabel(generation.meta),
-        batch_strategy: `1x${batchEntries.length}`
+        llm_provider: formatLlmProviderLabel(matched.meta),
+        batch_strategy: `${totalBatches}x${MONDAI_GENERATION_CHUNK_SIZE}`,
+        language_guard: matched.meta?.languageGuard || { passed: false }
       })
     ]);
 
@@ -2378,8 +2906,8 @@ async function publishBlueprintExam(params) {
     snapshotId,
     blueprint
   } = params;
-  const title = buildPublishedExamTitle({ level, mode, variantKey, setNo, bankDateYmd });
-  const description = buildPublishedExamDescription({ level, mode, variantKey, bankDateYmd });
+  const title = buildPublishedExamTitle({ level, mode, variantKey, setNo, bankDateYmd, examId: examSpec?.exam_id });
+  const description = buildPublishedExamDescription({ level, mode, variantKey, bankDateYmd, examId: examSpec?.exam_id });
   const expiresAt = new Date(`${addDaysToDateYmd(bankDateYmd, DAILY_BANK_RETENTION_DAYS)}T23:59:59.999Z`).toISOString();
   const blueprintHashes = extractUniqueMondaiHashes(blueprint);
   const meta = {
@@ -2508,12 +3036,13 @@ async function selectPublishedExamBlueprint(options = {}) {
     allowRepeat = false
   } = options;
 
+  const examType = inferExamTypeFromExamId(examId || 'jlpt');
   const normalizedRequestedIds = normalizeMondaiIdList(requestedMondaiIds, 64);
   const candidateVariantKeys = uniqueStrings([
     ...(variantKey && !String(variantKey).startsWith('custom:') ? [variantKey] : []),
     ...ensureArray(fallbackVariantKeys),
-    ...inferPublishedVariantCandidates(normalizedRequestedIds)
-  ], DAILY_BANK_VARIANTS.length + 2).filter((key) => key === 'full' || DAILY_BANK_VARIANT_MAP.has(key));
+    ...inferPublishedVariantCandidates(normalizedRequestedIds, examType)
+  ], getExamVariants(examType).length + 2).filter((key) => key === 'full' || getVariantMaps(examType).map.has(key));
 
   if (!examId || !level || !mode || candidateVariantKeys.length === 0) {
     return null;
@@ -2682,14 +3211,15 @@ async function generateDailyBankVariant(params) {
     mode,
     variantKey,
     dateYmd,
-    snapshotId
+    snapshotId,
+    setCount = DAILY_BANK_SET_COUNT
   } = params;
 
   const variantSpec = buildExamVariantSpec(baseSpec, variantKey);
   const reservedHashes = new Set();
   const published = [];
 
-  for (let setNo = 1; setNo <= DAILY_BANK_SET_COUNT; setNo += 1) {
+  for (let setNo = 1; setNo <= setCount; setNo += 1) {
     const seed = crypto.createHash('sha256')
       .update(`${variantSpec.exam_id}|${level}|${mode}|${variantKey}|${dateYmd}|${setNo}`)
       .digest('hex');
@@ -2751,8 +3281,8 @@ async function runDailyBankWorkflow(options = {}) {
   const levels = uniqueStrings(options.levels || DAILY_BANK_LEVELS, DAILY_BANK_LEVELS.length);
   const modes = uniqueStrings(options.modes || DAILY_BANK_MODES, DAILY_BANK_MODES.length);
   const variantKeys = uniqueStrings(
-    options.variants || DAILY_BANK_VARIANTS.map((variant) => variant.key),
-    DAILY_BANK_VARIANTS.length
+    options.variants || getExamVariants('jlpt').map((variant) => variant.key),
+    getExamVariants('jlpt').length
   );
   const results = [];
 
@@ -2775,7 +3305,8 @@ async function runDailyBankWorkflow(options = {}) {
             mode,
             variantKey,
             dateYmd,
-            snapshotId
+            snapshotId,
+            setCount: options.setCount || DAILY_BANK_SET_COUNT
           }));
         }
 
@@ -3050,6 +3581,9 @@ async function hydratePendingBlueprintSlots(params) {
  */
 async function buildExamBlueprint(examSpec, level, mode, seed, setNo, plan, snapshotId, selectionOptions = {}) {
   if (!snapshotId) throw new Error('Snapshot required');
+  if (!Array.isArray(examSpec.groups)) {
+    throw createRouterError('examSpec.groups must be an array', { retryable: false, code: 'invalid_exam_spec' });
+  }
 
   const {
     userId = null,
@@ -3232,8 +3766,11 @@ async function buildExamBlueprint(examSpec, level, mode, seed, setNo, plan, snap
   // Re-process reading slots if this is a full exam or has reading section
   // Note: Only apply if we have multiple reading mondai to select from.
   const readingGroup = blueprint.groups.find(g => g.group_id === 'main' || g.group_id === 'reading');
-  if (readingGroup && READING_TIME_BUDGET[mode] && READING_TIME_BUDGET[mode][level]) {
-    const budgetSec = READING_TIME_BUDGET[mode][level];
+  const examTypeForReading = inferExamTypeFromExamId(examSpec?.exam_id || 'jlpt');
+  const examConfigForReading = getExamConfig(examTypeForReading);
+  const readingBudget = examConfigForReading.timeBudget;
+  if (readingGroup && readingBudget[mode] && readingBudget[mode][level]) {
+    const budgetSec = readingBudget[mode][level];
 
     // Filter out only reading slots
     const readingSlots = readingGroup.mondai_slots.filter(s => s.delivery_mode === 'whole');
@@ -3258,10 +3795,10 @@ async function buildExamBlueprint(examSpec, level, mode, seed, setNo, plan, snap
 
     // 1. Ensure type diversity (Greedy)
     // Permitted types needed? 
-    const requiredTypes = JLPT_READING_TYPES[level] || [];
+    const requiredTypes = examConfigForReading.readingTypes[level] || [];
 
     // Shuffle candidates for randomness
-    candidates.sort(() => Math.random() - 0.5);
+    candidates.sort(() => rng() - 0.5);
 
     // Try to pick one of each available type first
     for (const type of requiredTypes) {
@@ -3328,7 +3865,7 @@ const GEMINI_TTS_MODELS = [
 ];
 
 const READING_TYPE_SET = new Set(['reading_short', 'reading_mid', 'reading_long', 'reading_compare', 'reading_info']);
-const LISTENING_TYPES = ['listening_task', 'listening_main', 'listening_general', 'listening_quick', 'listening_integrated', 'listening_dialogue', 'listening_mono', 'listen_respond', 'listen_integration', 'listen_task'];
+const LISTENING_TYPES = ['listening_task', 'listening_main', 'listening_general', 'listening_quick', 'listening_integrated', 'listening_dialogue', 'listening_passage', 'listening_mono', 'listen_respond', 'listen_integration', 'listen_task'];
 const LISTENING_TYPE_SET = new Set(LISTENING_TYPES);
 const PASSAGE_REQUIRED_TYPE_SET = new Set(['grammar_passage', ...READING_TYPE_SET]);
 const PASSAGE_FORBIDDEN_TYPE_SET = new Set(['kanji', 'vocab_context', 'vocab_synonym', 'vocab_usage', 'grammar_select', 'grammar_order', ...LISTENING_TYPES]);
@@ -3865,33 +4402,74 @@ app.post('/api/grade-test', authMiddleware, async (req, res) => {
           wrongQuestions,
           totalCount
         });
-        const detailedPrompt = buildDetailedGradeAnalysisPrompt({
+        const splitThreshold = Number.parseInt(process.env.GRADE_SPLIT_THRESHOLD || '3', 10);
+        const useSplitGrading = wrongQuestions.length > splitThreshold;
+        const gradingExamMeta = { ...examMeta, total_score: correctCount, max_score: totalCount };
+        const gradingUserContext = buildUserLearningContext(userData, examMeta, uiLocale);
+        const sharedGradingBase = {
+          examMeta: gradingExamMeta,
           uiLocale,
-          examMeta: {
-            ...examMeta,
-            total_score: correctCount,
-            max_score: totalCount
-          },
-          wrongQuestions,
           weakTags,
           strongTags,
           scoreByGroup,
-          userLearningContext: buildUserLearningContext(userData, examMeta, uiLocale),
+          userLearningContext: gradingUserContext,
           fallbackSummary: analysisSummary,
-          responseProfile: analysisConfig.responseProfile
-        });
-        const analysisResult = await runJsonTask({
-          task: 'explain',
-          prompt: detailedPrompt,
-          validateResult: buildDetailedGradeAnalysisValidator(wrongQuestions.map((question) => question.id)),
-          maxTokens: analysisConfig.maxTokens,
-          timeoutMs: analysisConfig.timeoutMs,
+          responseProfile: analysisConfig.responseProfile,
           preferredProviders: analysisConfig.preferredProviders,
           preferredStageNames: analysisConfig.preferredStageNames,
           temperature: 0.2
+        };
+
+        const gradeTimeoutMs = Number.parseInt(process.env.GRADE_TIMEOUT_MS || String(analysisConfig.timeoutMs), 10);
+        let gradeTimedOut = false;
+        let analysis;
+
+        const gradeTimeoutPromise = new Promise(resolve =>
+          setTimeout(() => { gradeTimedOut = true; resolve(null); }, gradeTimeoutMs)
+        );
+
+        const gradeWorkPromise = useSplitGrading
+          ? (() => {
+              console.log(`[Grade V2] Split-grading: ${wrongQuestions.length} wrong > threshold ${splitThreshold}`);
+              return runSplitGrading({
+                wrongQuestions,
+                ...sharedGradingBase,
+                maxTokensSummary: analysisConfig.maxTokensSummary,
+                maxTokensMondai: analysisConfig.maxTokensMondai,
+                timeoutMs: analysisConfig.timeoutMs
+              });
+            })()
+          : (() => {
+              console.log(`[Grade V2] Single-call grading: ${wrongQuestions.length} wrong`);
+              const detailedPrompt = buildDetailedGradeAnalysisPrompt({
+                ...sharedGradingBase,
+                wrongQuestions
+              });
+              return runJsonTask({
+                task: 'explain',
+                prompt: detailedPrompt,
+                validateResult: buildDetailedGradeAnalysisValidator(wrongQuestions.map((q) => q.id)),
+                maxTokens: analysisConfig.maxTokens,
+                timeoutMs: analysisConfig.timeoutMs,
+                preferredProviders: analysisConfig.preferredProviders,
+                preferredStageNames: analysisConfig.preferredStageNames,
+                temperature: 0.2
+              }).then(r => r?.result || {});
+            })();
+
+        const gradeRace = await Promise.race([gradeWorkPromise, gradeTimeoutPromise]).catch(err => {
+          console.warn(`[Grade V2] AI grading error (will use fallback): ${err.message}`);
+          return null;
         });
 
-        const analysis = analysisResult?.result || {};
+        if (gradeTimedOut || gradeRace === null) {
+          console.warn(`[Grade V2] AI grading ${gradeTimedOut ? "timed out" : "failed"} – returning fallback result without AI enrichment`);
+          analysis = {};
+        } else {
+          analysis = gradeRace;
+        }
+
+
         analysisSummary = {
           ...analysisSummary,
           ...ensureObject(analysis.summary),
@@ -4090,14 +4668,34 @@ async function loadExamBaseSpec(examType = 'jlpt') {
   return cloneJson(spec);
 }
 
-async function buildDailyBankExamSpec(level, examType = 'jlpt') {
+function inferExamTypeFromLevel(level, examType) {
+  if (examType) return String(examType || 'jlpt').trim().toLowerCase();
+  const lv = String(level || '').toUpperCase();
+  if (lv.startsWith('HSK')) return 'hsk';
+  if (lv.startsWith('N') && ['N1', 'N2', 'N3', 'N4', 'N5'].includes(lv)) return 'jlpt';
+  return 'jlpt';
+}
+
+async function buildDailyBankExamSpec(level, examType) {
   const normalizedLevel = String(level || 'N5').toUpperCase();
-  const baseSpec = await loadExamBaseSpec(examType);
+  const inferredExamType = inferExamTypeFromLevel(normalizedLevel, examType);
+  const baseSpec = await loadExamBaseSpec(inferredExamType);
+
+  let levelSpec = baseSpec;
+  if (Array.isArray(baseSpec.levels)) {
+    const match = baseSpec.levels.find((entry) => String(entry.level || '').toUpperCase() === normalizedLevel);
+    if (match) {
+      const { levels, ...rest } = baseSpec;
+      levelSpec = { ...rest, ...match };
+      delete levelSpec.levels;
+    }
+  }
+
   return {
-    ...baseSpec,
-    exam_id: `${String(examType || 'jlpt').toLowerCase()}_${normalizedLevel}`,
+    ...levelSpec,
+    exam_id: `${inferredExamType}_${normalizedLevel}`,
     level: normalizedLevel,
-    display_name_vi: `${baseSpec.display_name_vi || String(examType || 'JLPT').toUpperCase()} ${normalizedLevel}`
+    display_name_vi: `${levelSpec.display_name_vi || inferredExamType.toUpperCase()} ${normalizedLevel}`
   };
 }
 
@@ -4174,7 +4772,8 @@ function filterExamSpecByMondaiIds(examSpec, allowedMondaiIds) {
 }
 
 function buildExamVariantSpec(examSpec, variantKey) {
-  const variant = DAILY_BANK_VARIANT_MAP.get(variantKey);
+  const examType = inferExamTypeFromExamId(examSpec?.exam_id || 'jlpt');
+  const variant = getVariantMaps(examType).map.get(variantKey);
   if (!variant) {
     throw new Error(`Unsupported daily bank variant: ${variantKey}`);
   }
@@ -4191,11 +4790,8 @@ function normalizeMondaiIdList(values, limit = 64) {
   ).sort();
 }
 
-function getDailyBankFullVariantMondaiIds() {
-  return normalizeMondaiIdList(
-    DAILY_BANK_VARIANTS.flatMap((variant) => Array.isArray(variant.mondaiIds) ? variant.mondaiIds : []),
-    64
-  );
+function getDailyBankFullVariantMondaiIds(examType = 'jlpt') {
+  return getVariantMaps(examType).fullIds;
 }
 
 function getRequestedMondaiIds(examSpec) {
@@ -4203,15 +4799,17 @@ function getRequestedMondaiIds(examSpec) {
 }
 
 function inferExamVariantKey(examSpec) {
+  const examType = inferExamTypeFromExamId(examSpec?.exam_id || 'jlpt');
+  const maps = getVariantMaps(examType);
   const normalizedIds = getRequestedMondaiIds(examSpec);
   if (normalizedIds.length === 0) return 'custom:empty';
 
   const joined = normalizedIds.join('|');
-  if (joined === getDailyBankFullVariantMondaiIds().join('|')) {
+  if (joined === maps.fullIds.join('|')) {
     return 'full';
   }
-  if (DAILY_BANK_EXACT_VARIANT_LOOKUP.has(joined)) {
-    return DAILY_BANK_EXACT_VARIANT_LOOKUP.get(joined);
+  if (maps.exact.has(joined)) {
+    return maps.exact.get(joined);
   }
   return `custom:${joined}`;
 }
@@ -4236,7 +4834,14 @@ function filterBlueprintByMondaiIds(blueprint, allowedMondaiIds) {
   return filteredBlueprint;
 }
 
-function inferPublishedVariantCandidates(examSpecOrMondaiIds) {
+function inferPublishedVariantCandidates(examSpecOrMondaiIds, examType) {
+  let inferredExamType = examType;
+  if (!inferredExamType) {
+    inferredExamType = Array.isArray(examSpecOrMondaiIds)
+      ? 'jlpt'
+      : inferExamTypeFromExamId(examSpecOrMondaiIds?.exam_id || examSpecOrMondaiIds?.meta?.exam_id || 'jlpt');
+  }
+  const maps = getVariantMaps(inferredExamType);
   const normalizedIds = Array.isArray(examSpecOrMondaiIds)
     ? normalizeMondaiIdList(examSpecOrMondaiIds, 64)
     : getRequestedMondaiIds(examSpecOrMondaiIds);
@@ -4244,17 +4849,16 @@ function inferPublishedVariantCandidates(examSpecOrMondaiIds) {
   if (normalizedIds.length === 0) return [];
 
   const joined = normalizedIds.join('|');
-  const fullJoined = getDailyBankFullVariantMondaiIds().join('|');
-  if (joined === fullJoined) {
+  if (joined === maps.fullIds.join('|')) {
     return ['full'];
   }
 
-  const exact = DAILY_BANK_EXACT_VARIANT_LOOKUP.get(joined);
+  const exact = maps.exact.get(joined);
   if (exact) {
     return exact === 'full' ? ['full'] : [exact, 'full'];
   }
 
-  const containingKeys = DAILY_BANK_VARIANTS
+  const containingKeys = maps.variants
     .filter((variant) => variant.key !== 'full' && Array.isArray(variant.mondaiIds))
     .filter((variant) => {
       const variantIds = normalizeMondaiIdList(variant.mondaiIds, 64);
@@ -4263,19 +4867,23 @@ function inferPublishedVariantCandidates(examSpecOrMondaiIds) {
     .sort((left, right) => ensureArray(left.mondaiIds).length - ensureArray(right.mondaiIds).length)
     .map((variant) => variant.key);
 
-  return uniqueStrings([...containingKeys, 'full'], DAILY_BANK_VARIANTS.length + 1);
+  return uniqueStrings([...containingKeys, 'full'], maps.variants.length + 1);
 }
 
-function buildPublishedExamTitle({ level, mode, variantKey, setNo, bankDateYmd }) {
-  const variant = DAILY_BANK_VARIANT_MAP.get(variantKey);
+function buildPublishedExamTitle({ level, mode, variantKey, setNo, bankDateYmd, examId }) {
+  const examType = inferExamTypeFromExamId(examId || 'jlpt');
+  const variant = getVariantMaps(examType).map.get(variantKey);
   const variantLabel = variant?.title || variantKey;
-  return `[DailyBank ${bankDateYmd}] JLPT ${level} ${mode} ${variantLabel} #${setNo}`;
+  const family = examType.toUpperCase();
+  return `[DailyBank ${bankDateYmd}] ${family} ${level} ${mode} ${variantLabel} #${setNo}`;
 }
 
-function buildPublishedExamDescription({ level, mode, variantKey, bankDateYmd }) {
-  const variant = DAILY_BANK_VARIANT_MAP.get(variantKey);
+function buildPublishedExamDescription({ level, mode, variantKey, bankDateYmd, examId }) {
+  const examType = inferExamTypeFromExamId(examId || 'jlpt');
+  const variant = getVariantMaps(examType).map.get(variantKey);
   const variantLabel = variant?.title || variantKey;
-  return `Prebuilt daily bank for JLPT ${level} ${mode} ${variantLabel} on ${bankDateYmd}`;
+  const family = examType.toUpperCase();
+  return `Prebuilt daily bank for ${family} ${level} ${mode} ${variantLabel} on ${bankDateYmd}`;
 }
 
 // ============ User Management ============
@@ -4663,8 +5271,9 @@ async function generateGeminiTTS(text, language, speed = 1.0, voice) {
 
 function getExamPromptProfile(examSpec) {
   const examId = String(examSpec?.exam_id || '').toLowerCase();
+  const language = examSpec?.language || 'ja-JP';
 
-  if (examId.includes('jlpt') || examSpec?.language === 'ja-JP') {
+  if (examId.includes('jlpt') || language === 'ja-JP') {
     const jlptCanDo = {
       'N5': {
         desc: 'Understand very basic sentences. Familiar, concrete daily topics. Explicit information only.',
@@ -4703,6 +5312,50 @@ function getExamPromptProfile(examSpec) {
 - Belongs to ${examSpec.level} OR lower
 - Frequently appears in official JLPT prep materials
 - Natural Japanese usage (no textbook artifacts)`
+    };
+  }
+
+if (examId.includes('hsk') || language === 'zh-CN') {
+    const hskCanDo = {
+      'HSK1': {
+        desc: 'Understand and use the most common Chinese daily expressions and very basic sentences.',
+        grammar: 'basic subject-verb/object order, simple question words, no complex clauses, pinyin reliance',
+        types: 'character recognition, vocabulary context, basic sentence formation, literal short-dialogue comprehension'
+      },
+      'HSK2': {
+        desc: 'Understand simple main points of short texts and voice messages. Express needs in direct situations.',
+        grammar: 'adverbial de, directional complements, partial sentence components, simple shi/cai, mei/buyao',
+        types: 'vocabulary context, synonym selection, sentence insertion, dialogue + short passage comprehension'
+      },
+      'HSK3': {
+        desc: 'Understand main points of short standard messages on work, school and leisure. Handle routine travel situations.',
+        grammar: 'ba construction, bei passive, complement forms, ba vs bei, comparative bi, embedded clauses'
+      },
+      'HSK4': {
+        desc: 'Understand main points of clear standard speech in routine matters. Discuss in basic terms on familiar topics.',
+        grammar: 'conditional jiaru/youshi, ba construction, topic-comment, concessive suiran/jinchi, double-subject',
+        types: 'longer passage comprehension with implicit points, integrated listening, grammar in context'
+      },
+      'HSK5': {
+        desc: 'Understand main points of complex speech on concrete and abstract topics in professional or educational settings.',
+        grammar: 'SVO order with complex modifiers, clause stacking, mixed constructions, suiran-dao, yuqiexiaoyu, emphasis dou/lian',
+        types: 'longer passage comprehension, multi-step integrated listening, grammar application in essays'
+      },
+      'HSK6': {
+        desc: 'Understand long, complex texts on abstract and technical subjects, appreciating stylistic and semantic nuance.',
+        grammar: 'flexible word order, heavy topicalization, embedded relative clauses, rhetorical devices, classical-modern hybrids'
+      }
+    };
+    return {
+      family: 'HSK',
+      authority: 'Center for Language Education of China (HSK Center)',
+      systemRole: 'You are an AI Expert that generates HSK exam content.',
+      levelProfiles: hskCanDo,
+      fallbackLevel: hskCanDo.HSK3,
+      scopeRules: `Vocabulary and grammar MUST satisfy ALL conditions:
+|- Belongs to ${examSpec.level} OR lower
+|- Appears in official HSK prep materials or standard Chinese corpora
+|- Natural Chinese usage (no textbook artifacts)`
     };
   }
 
@@ -4759,7 +5412,7 @@ function buildMondaiChunkPrompt(examSpec, mode, group, groupIndex, mondaiToGener
   const promptProfile = getExamPromptProfile(examSpec);
 
   // Reading type IDs for special handling
-  const readingTypes = ['reading_short', 'reading_mid', 'reading_long', 'reading_compare', 'reading_info'];
+  const readingTypes = ['reading_short', 'reading_mid', 'reading_long', 'reading_compare', 'reading_info', 'reading_cloze', 'reading_sentence', 'reading_comprehension'];
   // Listening type IDs
   const listeningTypes = LISTENING_TYPES;
 
@@ -4773,7 +5426,8 @@ function buildMondaiChunkPrompt(examSpec, mode, group, groupIndex, mondaiToGener
     const officialLabel = `${isListening || String(m.mondai_id || '').startsWith('L') ? 'Listen' : 'Mondai'} ${officialNum}`;
 
     if (isReading) {
-      const targets = PASSAGE_LENGTH_TARGETS[mode] || PASSAGE_LENGTH_TARGETS['official'];
+      const promptExamType = inferExamTypeFromExamId(examSpec?.exam_id || 'jlpt');
+      const targets = getExamConfig(promptExamType).passageTargets[mode] || getExamConfig(promptExamType).passageTargets['official'];
       const type = m.types.find(t => targets[t]) || 'reading_mid';
       const targetLength = targets[type] || 'medium length';
 
@@ -4789,7 +5443,7 @@ function buildMondaiChunkPrompt(examSpec, mode, group, groupIndex, mondaiToGener
     ★★★ LISTENING AUDIO RULES ★★★
     - This is a listening mondai. It MUST include mondai.media.script_text.
     - Put script_text at MONDAI level only: mondai.media.script_text (NOT in items)
-    - Use natural Japanese audio transcript only. No headers, no explanations inside script_text.
+    - Use natural ${getTtsLanguageName(examSpec.language || 'zh-CN')} audio transcript only. No headers, no explanations inside script_text.
     - Preferred script format for dialogue: "A: こんにちは\nB: はい、こんにちは"
     - If monologue, still place the full transcript in mondai.media.script_text
     - For listening mondai, omit passage.text entirely
@@ -4864,7 +5518,7 @@ ${usedVocabulary.length > 0 ? `Sample Vocabulary: ${usedVocabulary.slice(0, 6).j
       return `- ${m.mondai_id}: include a short passage.text and make all ${totalQuestions} questions depend on that passage context; do not generate isolated grammar questions here.`;
     }
     if (isListening) {
-      return `- ${m.mondai_id}: this is listening content, so put all audio transcript in mondai.media.script_text only; items must not contain item.media; do not create passage.text; keep explain_brief in Vietnamese and keep script_text as natural Japanese audio lines only.`;
+      return `- ${m.mondai_id}: this is listening content, so put all audio transcript in mondai.media.script_text only; items must not contain item.media; do not create passage.text; keep explain_brief in Vietnamese and keep script_text as natural ${getTtsLanguageName(examSpec.language || 'zh-CN')} audio lines only.`;
     }
     if (primaryType === 'grammar_order') {
       return `- ${m.mondai_id}: each prompt must show 4 numbered fragments (1.-4. or ①-④) and all choices must be order patterns such as "1-3-2-4", not full sentences.`;
@@ -5188,27 +5842,188 @@ IMPORTANT:
 }
 
 function getDetailedGradeAnalysisRunConfig(options = {}) {
-  const wrongCount = Math.max(0, ensureArray(options.wrongQuestions).length);
+    const wrongCount = Math.max(0, ensureArray(options.wrongQuestions).length);
+    const envSummaryMax = Number.parseInt(process.env.LLM_GRADE_SUMMARY_MAX_TOKENS || '0', 10);
+    const envMondaiMax  = Number.parseInt(process.env.LLM_GRADE_MONDAI_MAX_TOKENS  || '0', 10);
 
-  return {
-    maxTokens: wrongCount <= 1 ? 2304 : wrongCount <= 3 ? 3072 : wrongCount <= 6 ? 4608 : 6144,
-    timeoutMs: wrongCount <= 1 ? 45000 : wrongCount <= 3 ? 60000 : 90000,
-    preferredProviders: wrongCount <= 3 ? ['gemini', 'openrouter'] : ['openrouter', 'gemini'],
-    preferredStageNames: wrongCount <= 3
-      ? ['gemini-key-a', 'gemini-key-b', 'gemini-key-a-compat', 'gemini-key-b-compat', 'openrouter-secondary', 'openrouter-primary']
-      : ['openrouter-secondary', 'gemini-key-a', 'gemini-key-b', 'gemini-key-a-compat', 'gemini-key-b-compat', 'openrouter-primary'],
-    responseProfile: {
-      maxStudyPlanSteps: wrongCount <= 3 ? 2 : 3,
-      maxFocusTags: wrongCount <= 3 ? 4 : 6,
-      maxExamplesPerQuestion: wrongCount <= 2 ? 1 : 2,
-      maxReviewTasksPerQuestion: 2,
-      maxPersonalizationHints: 3,
-      maxNextGoals: wrongCount <= 3 ? 2 : 3
-    }
-  };
+    // Single-call token budget (used when not split-grading)
+    const singleMaxTokens = wrongCount <= 1 ? 10240
+      : wrongCount <= 3 ? 16384
+      : wrongCount <= 6 ? 20480
+      : 24576;
+
+    // Split-grading budgets: summary once + per-mondai group
+    const maxTokensSummary = envSummaryMax > 0 ? envSummaryMax : 8000;
+    const maxTokensMondai  = envMondaiMax  > 0 ? envMondaiMax  : 6000;
+
+    return {
+      maxTokens: singleMaxTokens,
+      maxTokensSummary,
+      maxTokensMondai,
+      timeoutMs: wrongCount <= 1 ? 90000 : wrongCount <= 3 ? 120000 : wrongCount <= 6 ? 150000 : 180000,
+      preferredProviders: ['openrouter', 'gemini'],
+      preferredStageNames: [
+        'openrouter-primary',
+        'openrouter-secondary',
+        'openrouter-router',
+        'gemini-key-a',
+        'gemini-key-b'
+      ],
+      responseProfile: {
+        maxStudyPlanSteps: wrongCount <= 3 ? 2 : 3,
+        maxFocusTags: wrongCount <= 3 ? 4 : 6,
+        maxExamplesPerQuestion: wrongCount <= 2 ? 1 : 2,
+        maxReviewTasksPerQuestion: 2,
+        maxPersonalizationHints: 3,
+        maxNextGoals: wrongCount <= 3 ? 2 : 3
+      }
+    };
 }
 
-function buildDetailedGradeAnalysisPrompt({
+async function runSplitGrading({
+  wrongQuestions,
+  examMeta,
+  uiLocale,
+  weakTags,
+  strongTags,
+  scoreByGroup,
+  userLearningContext,
+  fallbackSummary,
+  responseProfile,
+  maxTokensSummary,
+  maxTokensMondai,
+  timeoutMs,
+  preferredProviders,
+  preferredStageNames,
+  temperature
+}) {
+  // Step 1: Generate Summary (no reasoning needed)
+  console.log("[SPLIT_GRADING] Step 1: Generating summary...");
+  const summaryPrompt = buildSummaryGradePrompt({
+    uiLocale,
+    examMeta,
+    wrongQuestions,
+    weakTags,
+    strongTags,
+    scoreByGroup,
+    userLearningContext,
+    fallbackSummary
+  });
+
+  const summaryValidator = (result) => {
+    const errors = [];
+    if (!result || typeof result !== "object") return ["result_not_object"];
+    if (!result.summary) errors.push("missing_summary");
+    else {
+      const s = result.summary;
+      if (!s.recommendation) errors.push("missing_recommendation");
+      if (!s.learner_summary) errors.push("missing_learner_summary");
+      if (!Array.isArray(s.study_plan)) errors.push("invalid_study_plan");
+      if (!Array.isArray(s.weak_tags)) errors.push("invalid_weak_tags");
+      if (!Array.isArray(s.strength_tags) && !Array.isArray(s.strong_tags)) errors.push("invalid_strong_tags");
+      if (!Array.isArray(s.focus_tags)) errors.push("invalid_focus_tags");
+      if (!Array.isArray(s.confusion_patterns)) errors.push("invalid_confusion_patterns");
+      if (!Array.isArray(s.personalization_hints)) errors.push("invalid_personalization_hints");
+      if (!Array.isArray(s.next_goals)) errors.push("invalid_next_goals");
+      if (!["step_by_step", "contrastive", "example_first"].includes(s.explanation_style)) {
+        errors.push("invalid_explanation_style");
+      }
+    }
+    return errors;
+  };
+
+  const summaryResult = await runJsonTask({
+    task: "explain",
+    prompt: summaryPrompt,
+    validateResult: summaryValidator,
+    maxTokens: maxTokensSummary,
+    timeoutMs: Math.min(timeoutMs, 60000),
+    preferredProviders: preferredProviders,
+    preferredStageNames: preferredStageNames,
+    temperature
+  });
+
+  const summary = summaryResult?.result?.summary || {};
+
+  // Step 2: Group wrong questions by mondai (or batch of 2-3)
+  const mondaiGroups = groupQuestionsByMondai(wrongQuestions);
+  const MONDAI_CONCURRENCY = Number.parseInt(process.env.GRADE_MONDAI_CONCURRENCY || "3", 10);
+  console.log("[SPLIT_GRADING] Step 2: Grading", mondaiGroups.length, "mondai groups (concurrency=" + MONDAI_CONCURRENCY + ")");
+
+  const allQuestionFeedback = {};
+
+  // Run mondai groups in concurrent batches to reduce total wall-clock time
+  function buildMondaiTask(group) {
+    const { mondaiId, mondaiName, questions } = group;
+    const mondaiPrompt = buildMondaiFeedbackPrompt({
+      uiLocale, mondaiId, mondaiName, questions, summary, weakTags, strongTags, responseProfile
+    });
+    const mondaiValidator = (result) => {
+      const errors = [];
+      if (!result || typeof result !== "object") return ["result_not_object"];
+      if (!result.question_feedback) errors.push("missing_question_feedback");
+      else {
+        questions.forEach((q) => {
+          const fb = result.question_feedback[q.id];
+          if (!fb) { errors.push(`missing_feedback:${q.id}`); return; }
+          ["why_wrong", "key_point", "mini_lesson"].forEach((f) => {
+            if (!fb[f] || !fb[f].trim()) errors.push(`empty_${f}:${q.id}`);
+          });
+          if (!Array.isArray(fb.review_tasks) || fb.review_tasks.length === 0) errors.push(`empty_review_tasks:${q.id}`);
+          if (!Array.isArray(fb.extra_examples)) errors.push(`missing_extra_examples:${q.id}`);
+        });
+      }
+      return errors;
+    };
+    return runJsonTask({
+      task: "explain", prompt: mondaiPrompt, validateResult: mondaiValidator,
+      maxTokens: maxTokensMondai, timeoutMs, preferredProviders, preferredStageNames, temperature
+    }).then(r => {
+      console.log("[SPLIT_GRADING] Done:", mondaiName, "(" + questions.length + " q)");
+      Object.assign(allQuestionFeedback, r?.result?.question_feedback || {});
+    }).catch(err => {
+      console.warn("[SPLIT_GRADING] Failed (skipping):", mondaiName, err.message);
+    });
+  }
+
+  for (let i = 0; i < mondaiGroups.length; i += MONDAI_CONCURRENCY) {
+    const batch = mondaiGroups.slice(i, i + MONDAI_CONCURRENCY);
+    console.log("[SPLIT_GRADING] Batch", Math.floor(i / MONDAI_CONCURRENCY) + 1, ":", batch.map(g => g.mondaiName).join(", "));
+    await Promise.all(batch.map(buildMondaiTask));
+  }
+
+  return { summary, question_feedback: allQuestionFeedback };
+}
+
+function groupQuestionsByMondai(questions) {
+  const groups = new Map();
+  questions.forEach((q) => {
+    const mondaiId = q.mondai_id || q.section_id || "default";
+    const mondaiName = q.mondai_name || q.section_name || "Mondai";
+    if (!groups.has(mondaiId)) {
+      groups.set(mondaiId, { mondaiId, mondaiName, questions: [] });
+    }
+    groups.get(mondaiId).questions.push(q);
+  });
+  // Split groups larger than 3 questions
+  const result = [];
+  for (const group of groups.values()) {
+    if (group.questions.length <= 3) {
+      result.push(group);
+    } else {
+      for (let i = 0; i < group.questions.length; i += 3) {
+        result.push({
+          mondaiId: group.mondaiId + "_part" + Math.floor(i / 3 + 1),
+          mondaiName: group.mondaiName + " (Part " + Math.floor(i / 3 + 1) + ")",
+          questions: group.questions.slice(i, i + 3)
+        });
+      }
+    }
+  }
+  return result;
+}
+
+function buildSummaryGradePrompt({
   uiLocale = 'vi',
   examMeta = {},
   wrongQuestions = [],
@@ -5317,6 +6132,69 @@ Rules:
 - Prefer short sentences and direct learner-facing language.
 - Output valid JSON only. No markdown. No commentary outside JSON.`;
 }
+
+// buildDetailedGradeAnalysisPrompt: used for single-call grading (<=GRADE_SPLIT_THRESHOLD wrong questions)
+// Same schema as buildSummaryGradePrompt - this is the combined summary+question_feedback prompt.
+function buildDetailedGradeAnalysisPrompt(opts) {
+  return buildSummaryGradePrompt(opts);
+}
+
+// buildMondaiFeedbackPrompt: used by runSplitGrading for per-mondai-group feedback.
+// Returns only question_feedback (no summary section).
+function buildMondaiFeedbackPrompt({
+  uiLocale = 'vi',
+  mondaiId = 'unknown',
+  mondaiName = 'Mondai',
+  questions = [],
+  summary = {},
+  weakTags = [],
+  strongTags = [],
+  responseProfile = {}
+}) {
+  const locale = normalizeUiLocale(uiLocale);
+  const feedbackLanguage = getFeedbackLanguageName(locale);
+  const maxExamplesPerQuestion = Math.max(1, Number(responseProfile.maxExamplesPerQuestion || 1));
+  const maxReviewTasksPerQuestion = Math.max(1, Number(responseProfile.maxReviewTasksPerQuestion || 2));
+  const recommendation = String(summary.recommendation || '').trim();
+  const explanationStyle = summary.explanation_style || 'step_by_step';
+
+  const questionsBlock = questions.map((q, i) =>
+    `[${i + 1}] id="${q.id}"\nPrompt: ${q.prompt}\nTags: ${ensureArray(q.tags).join(', ') || '(none)'}\nStudent chose: ${q.user_answer}\nCorrect answer: ${q.correct_answer}\nAuthor hint: ${q.explain_brief || '(none)'}${q.passage_snippet ? `\nContext: ${q.passage_snippet}` : ''}`
+  ).join('\n\n');
+
+  return `You are a JLPT coach giving per-question feedback in ${feedbackLanguage}.
+Mondai group: ${mondaiName} (id: ${mondaiId})
+Overall coaching style: ${explanationStyle}
+${recommendation ? `Overall recommendation: ${recommendation}` : ''}
+Weak tags across exam: ${uniqueStrings(weakTags, 6).join(', ') || '(none)'}
+
+Grade ONLY these ${questions.length} wrong questions. Output ONLY question_feedback for their ids.
+
+QUESTIONS:
+${questionsBlock}
+
+Return RAW JSON ONLY:
+{
+  "question_feedback": {
+    "<question_id>": {
+      "why_wrong": "<why wrong in ${feedbackLanguage}>",
+      "key_point": "<core point in ${feedbackLanguage}>",
+      "mini_lesson": "<2-4 coaching sentences in ${feedbackLanguage}>",
+      "extra_examples": [{ "target": "<Japanese>", "${locale}": "<translation>" }],
+      "review_tasks": ["<task1>", "<task2>"]
+    }
+  }
+}
+
+Rules:
+- "why_wrong" must compare chosen answer vs correct answer.
+- "key_point" is a brief recall hook.
+- "mini_lesson" tells the learner what clue to notice next time.
+- Return at most ${maxReviewTasksPerQuestion} review_tasks per question.
+- Return at most ${maxExamplesPerQuestion} extra_examples per question.
+- Output valid JSON only. No markdown. No commentary.`;
+}
+
 function buildTtsTextPrompt(text, language) {
   const langName = getTtsLanguageName(language);
 
@@ -5341,6 +6219,8 @@ function buildTtsTextPrompt(text, language) {
 }
 
 function getAdminSecretFromRequest(req) {
+  // Vercel cron requests are trusted: Vercel adds the x-vercel-cron header
+  if (req.headers['x-vercel-cron']) return process.env.WARMUP_SECRET || '';
   return req.headers['x-warmup-secret'];
 }
 
@@ -5377,16 +6257,16 @@ function getLlmConfigSnapshot() {
     ),
     tasks: taskStages,
     env: {
-      OPENROUTER_MODEL_GENERATE_PRIMARY: process.env.OPENROUTER_MODEL_GENERATE_PRIMARY || 'qwen/qwen3.6-plus-preview:free',
-      OPENROUTER_MODEL_GENERATE_SECONDARY: process.env.OPENROUTER_MODEL_GENERATE_SECONDARY || 'nvidia/nemotron-3-super-120b-a12b:free',
+      OPENROUTER_MODEL_GENERATE_PRIMARY: process.env.OPENROUTER_MODEL_GENERATE_PRIMARY || 'openai/gpt-oss-120b:free',
+      OPENROUTER_MODEL_GENERATE_SECONDARY: process.env.OPENROUTER_MODEL_GENERATE_SECONDARY || 'openai/gpt-oss-20b:free',
       OPENROUTER_MODEL_REPAIR_PRIMARY: process.env.OPENROUTER_MODEL_REPAIR_PRIMARY || 'nvidia/nemotron-3-nano-30b-a3b:free',
-      OPENROUTER_MODEL_REPAIR_SECONDARY: process.env.OPENROUTER_MODEL_REPAIR_SECONDARY || 'arcee-ai/trinity-large-preview:free',
-      OPENROUTER_MODEL_EXPLAIN_PRIMARY: process.env.OPENROUTER_MODEL_EXPLAIN_PRIMARY || 'qwen/qwen3.6-plus-preview:free',
-      OPENROUTER_MODEL_EXPLAIN_SECONDARY: process.env.OPENROUTER_MODEL_EXPLAIN_SECONDARY || 'nvidia/nemotron-3-super-120b-a12b:free',
+      OPENROUTER_MODEL_REPAIR_SECONDARY: process.env.OPENROUTER_MODEL_REPAIR_SECONDARY || 'openai/gpt-oss-20b:free',
+      OPENROUTER_MODEL_EXPLAIN_PRIMARY: process.env.OPENROUTER_MODEL_EXPLAIN_PRIMARY || 'openai/gpt-oss-120b:free',
+      OPENROUTER_MODEL_EXPLAIN_SECONDARY: process.env.OPENROUTER_MODEL_EXPLAIN_SECONDARY || 'openai/gpt-oss-20b:free',
       OPENROUTER_RPM: process.env.OPENROUTER_RPM || '5',
       BLUEPRINT_GENERATION_CONCURRENCY: process.env.BLUEPRINT_GENERATION_CONCURRENCY || '4',
       BLUEPRINT_GENERATION_CONCURRENCY_EFFECTIVE: String(getEffectiveBlueprintGenerationConcurrency()),
-      GEMINI_MODEL_FALLBACK: process.env.GEMINI_MODEL_FALLBACK || 'gemini-3.1-flash-lite-preview',
+      GEMINI_MODEL_FALLBACK: process.env.GEMINI_MODEL_FALLBACK || 'gemini-3.1-flash-lite',
       GEMINI_MODEL_FALLBACK_COMPAT: process.env.GEMINI_MODEL_FALLBACK_COMPAT || '',
       GEMINI_EMBEDDING_MODEL_PRIMARY: process.env.GEMINI_EMBEDDING_MODEL_PRIMARY || process.env.GEMINI_EMBEDDING_MODEL || 'gemini-embedding-001',
       GEMINI_EMBEDDING_MODEL_SECONDARY: process.env.GEMINI_EMBEDDING_MODEL_SECONDARY || '',
@@ -5427,6 +6307,24 @@ async function probeLlmStage(task, stage) {
         model: stage.model,
         maxTokens: 256,
         temperature: 0
+      });
+    } else if (stage.provider === '9router') {
+      response = await callNineRouterMultiKey({
+        prompt,
+        model: stage.model,
+        maxTokens: 256,
+        temperature: 0,
+        systemPrompt: stage.systemPrompt,
+        expectJson: true
+      });
+    } else if (stage.provider === 'nim') {
+      response = await callNIM({
+        prompt,
+        model: stage.model,
+        maxTokens: 256,
+        temperature: 0,
+        systemPrompt: stage.systemPrompt,
+        expectJson: true
       });
     } else {
       response = await callGeminiText({
@@ -5509,7 +6407,33 @@ app.post('/api/admin/llm-healthcheck', async (req, res) => {
       passed: results.filter((item) => item.ok).length,
       failed: results.filter((item) => !item.ok).length
     },
-    results
+    results,
+    keyPool: getPoolStats()
+  });
+});
+
+app.get('/api/admin/llm-healthcheck', async (req, res) => {
+  if (!isAuthorizedAdminRequest(req)) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  const tasks = ['generate', 'repair', 'explain'];
+  const results = [];
+  for (const task of tasks) {
+    const stages = buildProviderStages(task).slice(0, 1);
+    for (const stage of stages) {
+      results.push(await probeLlmStage(task, stage));
+    }
+  }
+  return res.json({
+    ok: true,
+    checkedAt: new Date().toISOString(),
+    summary: {
+      total: results.length,
+      passed: results.filter((item) => item.ok).length,
+      failed: results.filter((item) => !item.ok).length
+    },
+    results,
+    keyPool: getPoolStats()
   });
 });
 
@@ -5615,7 +6539,7 @@ app.get('/api/admin/daily-bank/status', async (req, res) => {
     targetPerBucket: DAILY_BANK_TARGET_PER_BUCKET,
     levels: DAILY_BANK_LEVELS,
     modes: DAILY_BANK_MODES,
-    variants: DAILY_BANK_VARIANTS.map((variant) => variant.key),
+    variants: getExamVariants('jlpt').map((variant) => variant.key),
     lastRunDateYmd: dailyBankRuntimeState.lastRunDateYmd,
     lastStartedAt: dailyBankRuntimeState.lastStartedAt,
     lastFinishedAt: dailyBankRuntimeState.lastFinishedAt,
@@ -5739,6 +6663,63 @@ app.get(['/api/admin/warmup', '/api/admin/warmup/:levelParam/:modeParam'], async
 
   } catch (err) {
     console.error('[Warmup] Error:', err);
+    if (isTemporaryUnavailableError(err)) {
+      return res.status(503).json(getTemporaryUnavailablePayload(err));
+    }
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * GET /api/admin/daily-bank/:levelParam/:modeParam
+ * Daily cron: fill snapshot buckets and publish DAILY_BANK_SET_COUNT full exams
+ * for one level + mode (cache-warm exam starts, lower live LLM usage).
+ * Query: set_count (test/light runs), date_ymd, level, mode.
+ * Auth: x-warmup-secret header or Vercel cron (x-vercel-cron header).
+ */
+app.get(['/api/admin/daily-bank', '/api/admin/daily-bank/:levelParam/:modeParam'], async (req, res) => {
+  const secret = getAdminSecretFromRequest(req);
+  const expectedSecret = process.env.WARMUP_SECRET;
+  if (!expectedSecret || secret !== expectedSecret) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  try {
+    if (!(await db.initDb())) {
+      return res.status(503).json({ error: 'DB unavailable' });
+    }
+
+    const level = String(req.params.levelParam || req.query.level || 'N2').toUpperCase();
+    const mode = String(req.params.modeParam || req.query.mode || 'standard').toLowerCase();
+    const setCount = Math.max(1, Number.parseInt(req.query.set_count || String(DAILY_BANK_SET_COUNT), 10));
+
+    const result = await runDailyBankWorkflow({
+      levels: [level],
+      modes: [mode],
+      variants: ['full'],
+      setCount,
+      dateYmd: req.query.date_ymd || undefined
+    });
+
+    if (result && result.ok === false) {
+      return res.status(409).json(result);
+    }
+
+    const levelResult = result?.results?.find((entry) => entry.level === level);
+    const publishedCount = (levelResult?.variants || []).reduce((sum, variant) => sum + (variant.publishedCount || 0), 0);
+
+    res.json({
+      ok: true,
+      level,
+      mode,
+      setCount,
+      variants: ['full'],
+      snapshotId: levelResult?.snapshotId || null,
+      warmStats: levelResult?.warmStats || null,
+      publishedCount
+    });
+  } catch (err) {
+    console.error('[DailyBank Cron] Error:', err);
     if (isTemporaryUnavailableError(err)) {
       return res.status(503).json(getTemporaryUnavailablePayload(err));
     }
@@ -6407,7 +7388,7 @@ async function deliverRequestedSlots(instanceKey, want) {
 }
 
 // POST /api/exam/start
-app.post('/api/exam/start', authMiddleware, async (req, res) => {
+app.post('/api/exam/start', authMiddleware, examStartRateLimiter, examStartGate, async (req, res) => {
   try {
     const {
       examSpec,
@@ -6427,13 +7408,33 @@ app.post('/api/exam/start', authMiddleware, async (req, res) => {
       return res.status(503).json({ error: 'DB unavailable for V2' });
     }
 
-    if (isDemoUserId(userId)) {
-      await cleanupExpiredDemoArtifacts();
+    if (isGuestUserId(userId)) {
+      await cleanupExpiredGuestArtifacts();
     }
 
     const user = await loadUserData(userId, req.user.email);
     const plan = user.plan || 'free';
     const level = examSpec.level || examSpec.default_level;
+
+    // Credit / quota check
+    const sections = req.body.sections || ["full"];
+    const examCost = credits.calculateExamCost(level, mode, sections);
+    const userPlanKey = req.user.planKey || "free";
+
+    const creditResult = await credits.checkAndDeductCredits(db, userId, userPlanKey, examCost, `exam_${Date.now()}_${Math.random().toString(36).substr(2,9)}`);
+    if (!creditResult.ok) {
+      return res.status(429).json({
+        error: creditResult.code,
+        message: creditResult.message,
+        remaining: creditResult.remaining,
+        total: creditResult.total,
+        used: creditResult.used,
+        cost: creditResult.cost,
+        planKey: userPlanKey
+      });
+    }
+    console.log("[Exam] Credit deducted:", { planKey: userPlanKey, cost: examCost, remaining: creditResult.remaining });
+
     const learnerHints = buildUserExamGenerationHints(user, { exam_id: examSpec.exam_id, level, mode });
     const variantKey = inferExamVariantKey(examSpec);
     const requestedMondaiIds = getRequestedMondaiIds(examSpec);
@@ -6502,11 +7503,7 @@ app.post('/api/exam/start', authMiddleware, async (req, res) => {
       let created = false;
 
       for (let attempt = 0; attempt < MAX_ATTEMPTS && !created; attempt++) {
-        const maxRes = await db.query(
-          'SELECT COALESCE(MAX(set_no), 0) + 1 AS next_set FROM exam_instances_cache WHERE user_id=$1 AND exam_id=$2 AND level=$3 AND mode=$4',
-          [userId, examSpec.exam_id, level, mode]
-        );
-        finalSetNo = maxRes.rows[0].next_set;
+        finalSetNo = 1 + Math.floor(Math.random() * 200); // random slot: avoids MAX+1 race on same-user parallel starts
         console.log(`[Exam] New set_no: ${finalSetNo} (attempt ${attempt + 1})`);
 
         const today = formatDateYmd();
@@ -6544,8 +7541,8 @@ app.post('/api/exam/start', authMiddleware, async (req, res) => {
         try {
           await db.query(`
             INSERT INTO exam_instances_cache
-            (instance_key, user_id, exam_id, level, mode, plan, seed, set_no, blueprint, delivery_state, answer_keys)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            (instance_key, user_id, exam_id, level, mode, plan, seed, set_no, blueprint, delivery_state, answer_keys, expires_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, CURRENT_TIMESTAMP + INTERVAL '30 days')
           `, [
             newInstanceKey, userId, examSpec.exam_id, level, mode, plan, seed, finalSetNo,
             JSON.stringify(newBlueprint),
@@ -6591,7 +7588,7 @@ app.post('/api/exam/start', authMiddleware, async (req, res) => {
 
         await db.query(`
           UPDATE exam_instances_cache
-          SET expires_at = (CURRENT_TIMESTAMP + INTERVAL '3 days'),
+          SET expires_at = (CURRENT_TIMESTAMP + INTERVAL '30 days'),
               delivery_state = $2
           WHERE instance_key = $1
         `, [instanceKey, JSON.stringify({ cursors: {} })]);
@@ -6631,8 +7628,8 @@ app.post('/api/exam/start', authMiddleware, async (req, res) => {
         try {
           await db.query(`
             INSERT INTO exam_instances_cache
-            (instance_key, user_id, exam_id, level, mode, plan, seed, set_no, blueprint, delivery_state, answer_keys)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            (instance_key, user_id, exam_id, level, mode, plan, seed, set_no, blueprint, delivery_state, answer_keys, expires_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, CURRENT_TIMESTAMP + INTERVAL '30 days')
           `, [
             newInstanceKey, userId, examSpec.exam_id, level, mode, plan, seed, finalSetNo,
             JSON.stringify(newBlueprint),
@@ -6977,10 +7974,44 @@ app.post('/api/exam/prefetch-tts', authMiddleware, async (req, res) => {
   }
 });
 
-// POST /api/coupon/redeem (Stub)
-app.post('/api/coupon/redeem', authMiddleware, async (req, res) => {
-  res.json({ success: false, message: "Coming soon" });
-});
+// POST /api/coupon/redeem Proxy
+  app.post('/api/coupon/redeem', authMiddleware, async (req, res) => {
+    try {
+      if (isGuestUserId(req.user.userId)) {
+        return res.status(403).json({ error: 'GUEST_REQUIRES_ACCOUNT', message: 'Sign in to redeem a coupon.' });
+      }
+      const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+      if (!code) return res.status(400).json({ error: 'MISSING_CODE', message: 'Coupon code is required.' });
+      const targetUserId = toUserUuid(req.user.userId);
+
+      const DASHBOARD_API_URL = process.env.DASHBOARD_API_URL || 'https://dasun.app';
+      const DASHBOARD_APP_KEY = process.env.DASHBOARD_APP_KEY || process.env.INTERNAL_APP_KEY || 'japanesePractice';
+      const DASHBOARD_SERVICE_TOKEN = process.env.DASHBOARD_SERVICE_TOKEN || process.env.INTERNAL_SERVICE_TOKEN || process.env.OAUTH_SERVICE_TOKEN || '';
+      const response = await fetch(`${DASHBOARD_API_URL}/api/internal/coupons/redeem`, {
+        method: 'POST',
+        headers: {
+          'x-app-key': DASHBOARD_APP_KEY,
+          'x-service-token': DASHBOARD_SERVICE_TOKEN,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ user_id: targetUserId || toUserUuid(req.user.userId), code })
+      });
+
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const detail = data.detail || {};
+        const code = detail.code || data.error || 'REDEEM_FAILED';
+        const message = detail.message || data.message || 'Unable to redeem this code.';
+        const status = (response.status === 401 || response.status === 403) ? 502 : response.status;
+        return res.status(status).json({ error: code, message, details: detail.details });
+      }
+
+      res.json(data);
+    } catch (e) {
+      console.error('[Coupon Redeem] Error:', e);
+      res.status(500).json({ error: 'REDEEM_FAILED', message: 'Unable to redeem this code.' });
+    }
+  });
 
 // POST /api/published-exams (Stub)
 app.get('/api/published-exams', authMiddleware, async (req, res) => {
@@ -6989,6 +8020,11 @@ app.get('/api/published-exams', authMiddleware, async (req, res) => {
 
 app.use('/api', (req, res) => {
   res.status(404).json({ error: 'API endpoint not found' });
+});
+
+// Health check endpoint (for Docker healthcheck) - MUST be before catch-all
+app.get('/health', (req, res) => {
+  res.json({ ok: true, timestamp: new Date().toISOString() });
 });
 
 // ============ Serve SPA ============
@@ -7013,7 +8049,7 @@ if (require.main === module) {
     app.listen(PORT, () => {
       console.log(`Language Exam Server running on http://localhost:${PORT}`);
       console.log(`DB Mode: ${DB_MODE} (Strict: ${IS_NEON_MODE})`);
-      console.log(`Auth Mode: ${IS_DEMO_MODE ? 'DEMO MODE (no auth required)' : 'Privy (' + PRIVY_APP_ID + ')'}`);
+      console.log(`Auth Mode: guest sessions${SESSION_INTROSPECT_URL ? ' + central introspection' : ''}`);
       console.log(`Daily Bank: ${DAILY_BANK_ENABLED ? (IS_VERCEL ? 'external-cron/admin endpoint' : 'startup+scheduler enabled') : 'disabled'}`);
       console.log(`Current-Day Rare Warm: ${CURRENT_DAY_RARE_BUCKET_WARM_ENABLED ? (IS_VERCEL ? 'disabled on vercel' : 'enabled') : 'disabled'}`);
     });
@@ -7039,7 +8075,28 @@ if (require.main === module) {
   })();
 }
 
+// Serve static web assets after API routes
+
 module.exports = app;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
