@@ -382,6 +382,67 @@ body::before {
   font-size: var(--text-xs);
 }
 
+.login-consent {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  margin: 0 0 var(--space-md);
+  text-align: left;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.login-consent input {
+  margin-top: 0.2rem;
+  flex-shrink: 0;
+}
+
+.login-consent a {
+  color: var(--ds-primary-strong);
+  text-decoration: underline;
+}
+
+.login-consent a:focus-visible,
+.site-legal-footer a:focus-visible {
+  outline: 2px solid var(--ds-primary-strong);
+  outline-offset: 2px;
+}
+
+.site-legal-footer {
+  margin-top: var(--space-lg);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+.site-legal-footer p {
+  margin: 0 0 0.35rem;
+}
+
+.site-legal-footer nav {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.35rem 0.85rem;
+}
+
+.site-legal-footer a {
+  color: var(--ds-primary-strong);
+  text-decoration: none;
+}
+
+.site-legal-footer a:hover {
+  text-decoration: underline;
+}
+
+.site-legal-footer--home {
+  width: var(--layout-width);
+  margin: var(--space-xl) auto var(--space-lg);
+  text-align: center;
+}
+
 /* ============================================
    Buttons
    ============================================ */

@@ -20,7 +20,7 @@ const IS_TEST_ENV = process.env.NODE_ENV === 'test' || process.env.VITEST === 't
 const fs = require('fs').promises;
 const path = require('path');
 const crypto = require('crypto');
-const { jwtVerify, SignJWT } = require('jose');
+const { jwtVerify } = require('jose');
 const db = require('./db');
 const credits = require('./credits');
 const {
@@ -33,7 +33,9 @@ const {
 } = require('./providers/llm-router');
 const { callOpenRouter } = require('./providers/openrouter');
 const { callNIM } = require('./providers/nim');
+const { callNineRouterMultiKey, getPoolStats } = require('./providers/ninerouter-pool');
 const { callGeminiText } = require('./providers/gemini');
+const { verifyAndPatchMondai } = require('./providers/language-guard');
 const {
   runEmbeddingBackfill
 } = require('./providers/embeddings');
@@ -67,30 +69,36 @@ const GENERATE_MAX_TOKENS = Math.max(
   4096,
   Number.parseInt(process.env.LLM_GENERATE_MAX_TOKENS || '16384', 10)
 );
-const SESSION_INTROSPECT_URL = process.env.SESSION_INTROSPECT_URL || 'https://dasun.app/api/internal/session/introspect';
-const IS_DEMO_MODE = !process.env.SESSION_INTROSPECT_URL;
-const DASUN_AUTHORIZE_URL = process.env.DASUN_AUTHORIZE_URL || 'https://sso.dasun.app/oauth/authorize';
-const OAUTH_TOKEN_URL = process.env.OAUTH_TOKEN_URL || 'https://sso.dasun.app/oauth/token';
+function normalizeDasunPublicBaseUrl(value) {
+  const parsed = new URL(value || 'https://dasun.app');
+  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('PUBLIC_BASE_URL must be an absolute HTTP(S) origin without credentials, query, or fragment.');
+  }
+  if (process.env.NODE_ENV === 'production' && parsed.protocol !== 'https:') {
+    throw new Error('PUBLIC_BASE_URL must use HTTPS in production.');
+  }
+  return parsed.origin;
+}
+
+const DASUN_PUBLIC_BASE_URL = normalizeDasunPublicBaseUrl(process.env.PUBLIC_BASE_URL);
+const dasunUrl = (path) => new URL(path, DASUN_PUBLIC_BASE_URL).toString();
+const SESSION_INTROSPECT_URL = dasunUrl('/api/internal/session/introspect');
+const OAUTH_TOKEN_URL = dasunUrl('/oauth/token');
 const OAUTH_CLIENT_ID = process.env.OAUTH_CLIENT_ID || 'japanesePractice';
 const OAUTH_SERVICE_TOKEN = process.env.OAUTH_SERVICE_TOKEN || process.env.INTERNAL_SERVICE_TOKEN || process.env.DASHBOARD_SERVICE_TOKEN || '';
 const OAUTH_REDIRECT_URI = process.env.OAUTH_REDIRECT_URI || '';
 const LOCAL_SESSION_COOKIE = process.env.LOCAL_SESSION_COOKIE || 'jp_session';
 const LOCAL_SESSION_SECURE = process.env.LOCAL_SESSION_SECURE === 'true' || process.env.NODE_ENV === 'production';
-const LOCAL_SESSION_MAX_AGE_SECONDS = Number.parseInt(process.env.LOCAL_SESSION_MAX_AGE_SECONDS || '604800', 10);
-const DASUN_JWT_ISSUER = process.env.DASUN_JWT_ISSUER || 'https://dasun.app';
+const LOCAL_SESSION_MAX_AGE_SECONDS = Math.max(60, Number.parseInt(process.env.LOCAL_SESSION_MAX_AGE_SECONDS || '604800', 10));
+const LOCAL_SESSION_LIFETIME_DAYS = Math.max(1, Math.ceil(LOCAL_SESSION_MAX_AGE_SECONDS / 86400));
+const GUEST_RETENTION_DAYS = Math.max(1, Number.parseInt(process.env.GUEST_RETENTION_DAYS || '7', 10));
+const GUEST_USER_PREFIX = 'guest:';
+const DASUN_JWT_ISSUER = process.env.DASUN_JWT_ISSUER || DASUN_PUBLIC_BASE_URL;
 const DASUN_JWT_PUBLIC_KEY = process.env.DASUN_JWT_PUBLIC_KEY || '';
 let dasunJwtKey = null;
-const DEMO_SESSION_HEADER = 'x-demo-session-id';
-const DEMO_USER_PREFIX = 'demo:';
-const DEMO_ACCESS_ISSUER = 'language-exam-demo';
-const DEMO_ACCESS_AUDIENCE = 'language-exam-demo-access';
-const DEMO_ACCESS_SECRET = Buffer.from(
-  process.env.DEMO_AUTH_SECRET || process.env.WARMUP_SECRET || crypto.randomBytes(32).toString('hex'),
-  'utf8'
-);
-let lastDemoCleanupAt = 0;
+let lastGuestCleanupAt = 0;
 const OAUTH_FLOW_COOKIE = process.env.OAUTH_FLOW_COOKIE || 'jp_oauth_flow';
-const OAUTH_FLOW_SECRET = Buffer.from(process.env.APP_SESSION_SECRET || process.env.DEMO_AUTH_SECRET || '', 'utf8');
+const OAUTH_FLOW_SECRET = Buffer.from(process.env.APP_SESSION_SECRET || '', 'utf8');
 
 function signOauthFlow(payload) {
   if (OAUTH_FLOW_SECRET.length < 32) throw new Error('APP_SESSION_SECRET must be at least 32 characters.');
@@ -203,7 +211,7 @@ function resolveCorsOptions(req, callback) {
     origin: allowOrigin ? (requestOrigin || true) : false,
     methods: ['GET', 'HEAD', 'POST', 'PUT', 'OPTIONS'],
     credentials: true,
-    allowedHeaders: ['Accept', 'Authorization', 'Content-Type', DEMO_SESSION_HEADER, 'x-warmup-secret'],
+    allowedHeaders: ['Accept', 'Authorization', 'Content-Type', 'x-warmup-secret'],
     maxAge: 600,
     optionsSuccessStatus: 204
   });
@@ -256,7 +264,7 @@ const limiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: Number.parseInt(process.env.RATE_LIMIT_MAX || '100', 10),
   message: { error: 'Too many requests, please try again later.' },
-  keyGenerator: (req) => req.get('x-demo-session-id') || req.ip
+  keyGenerator: (req) => req.ip
 });
 app.use(limiter);
 // Bounded concurrency for exam/start: protects DB pool and LLM generation from bursts
@@ -289,7 +297,7 @@ const examStartRateLimiter = rateLimit({
   message: { error: 'Too many exam starts, please slow down' },
   standardHeaders: true,
   legacyHeaders: false,
-  keyGenerator: (req) => req.get('x-demo-session-id') || req.user?.userId || req.ip
+  keyGenerator: (req) => req.user?.userId || req.ip
 });
 // Strict rate limiting for answer verification (prevent brute-force)
 const verifyAnswerLimiter = rateLimit({
@@ -332,70 +340,27 @@ function log(level, message, data = null) {
 }
 
 
-function isDemoUserId(userId) {
-  return userId === 'demo-user' || String(userId || '').startsWith(DEMO_USER_PREFIX);
+function isGuestUserId(userId) {
+  return String(userId || '').startsWith(GUEST_USER_PREFIX);
 }
 
-function getDemoUserFromRequest(req) {
-  const providedSessionId = req.get(DEMO_SESSION_HEADER);
-  if (!providedSessionId) {
-    return { userId: 'demo-user', email: 'demo@example.com' };
-  }
-
-  const rawSessionId = String(providedSessionId).trim();
-  const normalized = rawSessionId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || 'legacy-demo';
-  const suffix = crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 16);
-  return {
-    userId: `${DEMO_USER_PREFIX}${suffix}`,
-    email: `demo+${suffix}@example.com`
-  };
-}
-
-async function issueDemoAccessToken(demoUser) {
-  return new SignJWT({
-    mode: 'demo',
-    email: demoUser.email
-  })
-    .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
-    .setSubject(demoUser.userId)
-    .setIssuer(DEMO_ACCESS_ISSUER)
-    .setAudience(DEMO_ACCESS_AUDIENCE)
-    .setIssuedAt()
-    .setExpirationTime('72h')
-    .sign(DEMO_ACCESS_SECRET);
-}
-
-async function verifyDemoAccessToken(token) {
-  try {
-    const { payload } = await jwtVerify(token, DEMO_ACCESS_SECRET, {
-      issuer: DEMO_ACCESS_ISSUER,
-      audience: DEMO_ACCESS_AUDIENCE
-    });
-
-    if (payload?.mode !== 'demo') return null;
-    return payload;
-  } catch (_error) {
-    return null;
-  }
-}
-
-async function cleanupExpiredDemoArtifacts(force = false) {
-  if (!force && (Date.now() - lastDemoCleanupAt) < 10 * 60 * 1000) return;
-  lastDemoCleanupAt = Date.now();
+async function cleanupExpiredGuestArtifacts(force = false) {
+  if (!force && (Date.now() - lastGuestCleanupAt) < 10 * 60 * 1000) return;
+  lastGuestCleanupAt = Date.now();
 
   if (!(await db.initDb())) return;
 
+  const expiredGuestUsers = `SELECT DISTINCT user_id FROM sessions WHERE user_id LIKE 'guest:%' AND expires_at <= NOW()`;
   try {
-    await db.query(`DELETE FROM attempts WHERE (user_id = 'demo-user' OR user_id LIKE 'demo:%') AND started_at < NOW() - INTERVAL '3 days'`);
-    await db.query(`DELETE FROM exam_instances_cache WHERE (user_id = 'demo-user' OR user_id LIKE 'demo:%') AND created_at < NOW() - INTERVAL '30 days'`);
-    await db.query(`DELETE FROM sessions WHERE (user_id = 'demo-user' OR user_id LIKE 'demo:%') AND created_at < NOW() - INTERVAL '3 days'`);
-    await db.query(`DELETE FROM users WHERE (id = 'demo-user' OR id LIKE 'demo:%') AND COALESCE(last_login_at, created_at, NOW()) < NOW() - INTERVAL '3 days'`);
+    await db.query(`DELETE FROM user_credit_usage WHERE user_id IN (${expiredGuestUsers})`);
+    await db.query(`DELETE FROM user_mondai_history WHERE user_id IN (${expiredGuestUsers})`);
+    await db.query(`DELETE FROM user_published_exam_history WHERE user_id IN (${expiredGuestUsers})`);
+    await db.query(`DELETE FROM exam_instances_cache WHERE user_id IN (${expiredGuestUsers})`);
+    await db.query(`DELETE FROM users WHERE id IN (${expiredGuestUsers})`);
   } catch (error) {
-    console.warn('[DemoCleanup] Failed:', error.message);
+    console.warn('[GuestCleanup] Failed:', error.message);
   }
 }
-
-
 
 async function exchangeAuthorizationCode({ code, codeVerifier, state, redirectUri }) {
   await db.initDb();
@@ -465,13 +430,13 @@ async function exchangeAuthorizationCode({ code, codeVerifier, state, redirectUr
   }
 }
 
-function setLocalSessionCookie(res, token) {
+function setLocalSessionCookie(res, token, maxAgeSeconds = LOCAL_SESSION_MAX_AGE_SECONDS) {
   appendCookie(res, LOCAL_SESSION_COOKIE, token, {
     httpOnly: true,
     secure: LOCAL_SESSION_SECURE,
     sameSite: 'Lax',
     path: '/',
-    maxAgeSeconds: LOCAL_SESSION_MAX_AGE_SECONDS
+    maxAgeSeconds
   });
 }
 
@@ -607,36 +572,16 @@ async function resolveLocalSession(req) {
 }
 
 async function authMiddleware(req, res, next) {
-  if (!IS_DEMO_MODE) {
-    const localUser = await resolveLocalSession(req);
-    if (localUser) {
-      req.localSessionId = localUser.localSessionId;
-      req.user = localUser;
-      return next();
-    }
+  const localUser = await resolveLocalSession(req);
+  if (localUser) {
+    req.localSessionId = localUser.localSessionId;
+    req.user = localUser;
+    return next();
   }
 
-  // 1. Check for Bearer token FIRST (works for demo mode & cross-domain SSO tokens)
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const token = authHeader.substring(7);
-
-    if (token === 'demo-token') {
-      log('WARN', 'Rejected demo token outside demo mode', { path: req.path });
-      return res.status(401).json({ error: 'Invalid token' });
-    }
-
-    const demoPayload = await verifyDemoAccessToken(token);
-    if (demoPayload) {
-      req.user = {
-        userId: String(demoPayload.sub || 'demo-user'),
-        email: String(demoPayload.email || 'demo@example.com'),
-        planKey: credits.DEFAULT_TIER
-      };
-      return next();
-    }
-
-    // Try stateless JWT verification (no central call needed)
     if (DASUN_JWT_PUBLIC_KEY) {
       const jwtPayload = await verifyDasunJwt(token);
       if (jwtPayload) {
@@ -649,9 +594,8 @@ async function authMiddleware(req, res, next) {
       }
     }
 
-    // Fallback: central session introspection using Bearer header (cross-domain)
     if (SESSION_INTROSPECT_URL) {
-      const sessionData = await introspectSession({ 'Authorization': `Bearer ${token}` });
+      const sessionData = await introspectSession({ Authorization: `Bearer ${token}` });
       if (sessionData) {
         req.user = extractUserFromSessionData(sessionData);
         return next();
@@ -659,16 +603,8 @@ async function authMiddleware(req, res, next) {
     }
   }
 
-  // Full demo mode - no auth required at all
-  if (IS_DEMO_MODE) {
-    req.user = getDemoUserFromRequest(req);
-    req.user.planKey = (isDemoUserId(req.user.userId) ? 'demo' : credits.DEFAULT_TIER);
-    return next();
-  }
-
-  // 2. Central session introspection via cookie (Subdomain mode)
-  if (req.headers.cookie) {
-    const sessionData = await introspectSession({ 'Cookie': req.headers.cookie });
+  if (SESSION_INTROSPECT_URL && req.headers.cookie) {
+    const sessionData = await introspectSession({ Cookie: req.headers.cookie });
     if (sessionData) {
       req.user = extractUserFromSessionData(sessionData);
       return next();
@@ -790,14 +726,13 @@ const dailyBankRuntimeState = {
 // Get public config (no auth required)
 app.get('/api/config', (req, res) => {
   res.json({
-    dasunLoginUrl: process.env.DASUN_LOGIN_URL || 'https://sso.dasun.app/login',
-    guestMode: IS_DEMO_MODE
+    dasunPublicBaseUrl: DASUN_PUBLIC_BASE_URL,
+    guestMode: true
   });
 });
 
 app.get('/api/auth/start', (req, res) => {
   res.set({ 'Cache-Control': 'no-store', Pragma: 'no-cache', 'Referrer-Policy': 'no-referrer' });
-  if (IS_DEMO_MODE) return res.redirect(302, safeLocalReturnTo(req.query.return_to));
   try {
     const codeVerifier = crypto.randomBytes(32).toString('base64url');
     const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
@@ -812,10 +747,7 @@ app.get('/api/auth/start', (req, res) => {
       path: '/api/auth',
       maxAgeSeconds: 10 * 60
     });
-    const authorizeUrl = new URL(
-      DASUN_AUTHORIZE_URL || '/oauth/authorize',
-      DASUN_AUTHORIZE_URL ? undefined : `${String(process.env.DASUN_LOGIN_URL || 'https://dasun.app').replace(/\/login\/?$/, '').replace(/\/$/, '')}/`
-    );
+    const authorizeUrl = new URL(dasunUrl('/oauth/authorize'));
     authorizeUrl.searchParams.set('client_id', OAUTH_CLIENT_ID);
     authorizeUrl.searchParams.set('redirect_uri', redirectUri);
     authorizeUrl.searchParams.set('response_type', 'code');
@@ -866,28 +798,31 @@ function rejectLegacyCodeExchange(_req, res) {
 app.post('/api/auth/exchange-code', rejectLegacyCodeExchange);
 app.post('/auth/exchange-code', rejectLegacyCodeExchange);
 
-  app.post('/api/demo-login', async (req, res) => {
+app.post('/api/auth/guest', async (_req, res) => {
   try {
-    const demoUser = getDemoUserFromRequest(req);
-    const token = await issueDemoAccessToken(demoUser);
-    res.json({
-      success: true,
-      email: demoUser.email,
-      token,
-      isDemo: true
-    });
+    if (!(await db.initDb())) {
+      return res.status(503).json({ error: 'GUEST_AUTH_UNAVAILABLE', message: 'Guest access is temporarily unavailable.' });
+    }
+
+    await cleanupExpiredGuestArtifacts();
+    const guestId = crypto.randomUUID();
+    const userId = `${GUEST_USER_PREFIX}${guestId}`;
+    const email = `guest+${guestId}@localhost`;
+    const session = await manageSession(userId, null, email, 'guest', GUEST_RETENTION_DAYS);
+    setLocalSessionCookie(res, session.token, GUEST_RETENTION_DAYS * 86400);
+    return res.status(201).json({ success: true, email, isGuest: true });
   } catch (error) {
-    console.error('Demo login error:', error);
-    res.status(500).json({ error: 'Failed to create demo session' });
+    console.error('Guest login error:', error);
+    return res.status(500).json({ error: 'GUEST_AUTH_FAILED', message: 'Unable to start guest access.' });
   }
 });
 
 // Get current user info
 app.post('/api/me', authMiddleware, (req, res) => {
-  res.json({ userId: req.user.userId, email: req.user.email, planKey: req.user.planKey });
+  res.json({ userId: req.user.userId, email: req.user.email, planKey: req.user.planKey, isGuest: isGuestUserId(req.user.userId) });
 });
 
-// Logout endpoint (clears demo session / invalidates token client-side)
+// Logout endpoint clears the local session cookie and server-side session.
 app.post('/api/logout', async (req, res) => {
   const token = parseCookieHeader(req.headers.cookie, LOCAL_SESSION_COOKIE);
   if (token) {
@@ -1402,13 +1337,12 @@ async function loadUserData(userId, email) {
     throw new Error('Database unavailable. Please check connection.');
   }
 
-  // Standard Demo Mode (when DB is available but user is demo)
-  if (IS_DEMO_MODE || isDemoUserId(userId)) {
+  if (isGuestUserId(userId)) {
     return normalizeUserDataShape({
       history: [],
       mistakeBook: [],
       weakTags: [],
-      nickname: 'Demo User',
+      nickname: 'Guest',
       settings: {},
       learningProfile: {}
     });
@@ -1463,8 +1397,8 @@ async function saveUserData(userId, data, options = {}) {
     return { ok: false, persisted: false, reason: 'db_unavailable' };
   }
 
-  if (IS_DEMO_MODE || isDemoUserId(userId)) {
-    return { ok: true, persisted: false, reason: 'demo_user' };
+  if (isGuestUserId(userId)) {
+    return { ok: true, persisted: false, reason: 'guest_user' };
   }
 
   // Filter out heavy objects like ttsCache to prevent DB bloat
@@ -1554,11 +1488,6 @@ async function getExamInstanceAccess(userId, instanceKey) {
     return { ok: false, status: 404, error: 'Instance not found' };
   }
 
-  // Demo users: skip attempt-status check (attempts may have been cleaned up)
-  if (isDemoUserId(userId)) {
-    return { ok: true, attemptStatus: 'active' };
-  }
-
   const attempt = await db.query(
     `SELECT status
      FROM attempts
@@ -1573,7 +1502,7 @@ async function getExamInstanceAccess(userId, instanceKey) {
     attemptStatus: attempt.rows[0]?.status || null
   };
 }
-async function manageSession(userId, existingSessionId, email = '', planKey = credits.DEFAULT_TIER) {
+async function manageSession(userId, existingSessionId, email = '', planKey = credits.DEFAULT_TIER, expiresInDays = LOCAL_SESSION_LIFETIME_DAYS) {
   try {
     // Use transaction to ensure atomicity
     await db.query('BEGIN');
@@ -1594,8 +1523,7 @@ async function manageSession(userId, existingSessionId, email = '', planKey = cr
     if (existingSessionId && isUUID) {
       const res = await db.query('SELECT id, token FROM sessions WHERE id = $1 AND user_id = $2', [existingSessionId, userId]);
       if (res.rows.length > 0) {
-        // Refresh expiry (extend by 7 days)
-        await db.query("UPDATE sessions SET expires_at = NOW() + INTERVAL '7 days' WHERE id = $1", [existingSessionId]);
+        await db.query("UPDATE sessions SET expires_at = NOW() + ($2 * INTERVAL '1 day') WHERE id = $1", [existingSessionId, expiresInDays]);
         await db.query('COMMIT');
         return { id: res.rows[0].id, token: null };
       }
@@ -1609,9 +1537,9 @@ async function manageSession(userId, existingSessionId, email = '', planKey = cr
     const sessionTokenHash = crypto.createHash('sha256').update(sessionToken).digest('hex');
     const newSessionRes = await db.query(`
       INSERT INTO sessions (user_id, token, plan_key, expires_at)
-      VALUES ($1, $2, $3, NOW() + INTERVAL '7 days')
+      VALUES ($1, $2, $3, NOW() + ($4 * INTERVAL '1 day'))
       RETURNING id, token
-    `, [userId, sessionTokenHash, planKey]);
+    `, [userId, sessionTokenHash, planKey, expiresInDays]);
 
     await db.query('COMMIT');
     return { id: newSessionRes.rows[0].id, token: sessionToken };
@@ -1630,13 +1558,13 @@ app.post('/api/user-data', authMiddleware, async (req, res) => {
     // Check DB status
     const dbOk = await db.initDb();
 
-    if (dbOk && isDemoUserId(req.user.userId)) {
-      await cleanupExpiredDemoArtifacts();
+    if (dbOk && isGuestUserId(req.user.userId)) {
+      await cleanupExpiredGuestArtifacts();
     }
 
-    // Manage Session (only if DB available and not demo user)
+    // Guest sessions are created once by /api/auth/guest and do not slide on data access.
     let activeSessionId = null;
-    if (dbOk && !isDemoUserId(req.user.userId)) {
+    if (dbOk && !isGuestUserId(req.user.userId)) {
       try {
         activeSessionId = (await manageSession(req.user.userId, sessionId || req.localSessionId, req.user.email)).id;
       } catch (e) {
@@ -1648,8 +1576,8 @@ app.post('/api/user-data', authMiddleware, async (req, res) => {
     // Load Data
     const data = await loadUserData(req.user.userId, req.user.email);
 
-    // Update last login (only if DB available and not demo)
-    if (dbOk && !isDemoUserId(req.user.userId)) {
+    // Update last login for persisted accounts only.
+    if (dbOk && !isGuestUserId(req.user.userId)) {
       try {
         await db.query('UPDATE users SET last_login_at = NOW() WHERE id = $1', [req.user.userId]);
       } catch (e) {
@@ -1689,12 +1617,12 @@ app.put('/api/user-data', authMiddleware, async (req, res) => {
       learningProfile: mergePersistedLearningProfile(currentData.learningProfile, req.body?.learningProfile)
     };
     const saveResult = await saveUserData(req.user.userId, newData, {
-      requirePersistence: !IS_DEMO_MODE && !isDemoUserId(req.user.userId)
+      requirePersistence: !isGuestUserId(req.user.userId)
     });
     res.json({
       success: true,
       persisted: Boolean(saveResult?.persisted),
-      storage: saveResult?.reason === 'demo_user' ? 'client-local' : 'database'
+      storage: saveResult?.reason === 'guest_user' ? 'client-local' : 'database'
     });
   } catch (err) {
     console.error('Save user data error:', err);
@@ -1713,7 +1641,7 @@ app.post('/api/notebook', authMiddleware, async (req, res) => {
     const { question, note, tags, action } = req.body;
     const userId = req.user.userId;
 
-    if (IS_DEMO_MODE || isDemoUserId(userId)) return res.json({ success: true, demo: true });
+    if (isGuestUserId(userId)) return res.json({ success: true, guest: true });
 
     // 1. Ensure question exists in questions bank
     const hash = generateQuestionHash(question);
@@ -1753,7 +1681,7 @@ app.post('/api/notebook', authMiddleware, async (req, res) => {
 app.get('/api/notebook', authMiddleware, async (req, res) => {
   try {
     const userId = req.user.userId;
-    if (IS_DEMO_MODE || isDemoUserId(userId)) return res.json({ items: [] });
+    if (isGuestUserId(userId)) return res.json({ items: [] });
 
     const result = await db.query(`
       SELECT n.*, q.content, q.hash
@@ -2078,6 +2006,107 @@ function buildPromptExamSpecFromBlueprint(blueprint) {
   };
 }
 
+const MONDAI_GENERATION_CHUNK_SIZE = 3;
+
+function chunkMondaiBatch(entries, size) {
+  const chunks = [];
+  const chunkSize = Math.max(1, Math.min(MONDAI_GENERATION_CHUNK_SIZE, Number.parseInt(size, 10) || 1));
+  for (let i = 0; i < entries.length; i += chunkSize) {
+    chunks.push(entries.slice(i, i + chunkSize));
+  }
+  return chunks;
+}
+
+async function generateOneMondaiChunk({ chunkEntries, promptGroup, startMondaiIndex, examSpec, mode, learnerHints, batchIndex, totalBatches }) {
+  const mondaiBatch = chunkEntries.map((entry) => entry.mondaiDef);
+  const prompt = buildMondaiChunkPrompt(
+    examSpec,
+    mode,
+    promptGroup,
+    startMondaiIndex,
+    mondaiBatch,
+    startMondaiIndex,
+    [],
+    learnerHints
+  );
+  const validateMondaiChunkResult = buildMondaiChunkValidator(mondaiBatch, examSpec, mode);
+  const generationRunConfig = getMondaiGenerationRunConfig(mondaiBatch);
+
+  const generation = await runJsonTask({
+    task: 'generate',
+    prompt,
+    validateResult: validateMondaiChunkResult,
+    buildRepairPrompt: (context) => buildMondaiChunkRepairPrompt({
+      ...context,
+      examSpec,
+      mode,
+      mondaiBatch
+    }),
+    maxTokens: GENERATE_MAX_TOKENS,
+    temperature: generationRunConfig.temperature,
+    preferredProviders: generationRunConfig.preferredProviders,
+    preferredStageNames: generationRunConfig.preferredStageNames
+  });
+
+  const mondaiListRaw = Array.isArray(generation?.result?.mondai) ? generation.result.mondai : [];
+  if (mondaiListRaw.length === 0) {
+    throw createTemporaryUnavailableError(new Error(`Chunk ${batchIndex + 1}/${totalBatches} returned no mondai`));
+  }
+
+  const targetLanguage = (examSpec.language || 'ja-JP').split('-')[0].toUpperCase();
+  const mondaiSchema = {
+    type: 'array',
+    items: {
+      type: 'object',
+      required: ['mondai_id', 'question', 'options', 'correctAnswer', 'explanation', 'level', 'type'],
+      properties: {
+        mondai_id: { type: 'string' },
+        question: { type: 'string' },
+        options: { type: 'array', items: { type: 'string' }, maxItems: 4, minItems: 4 },
+        correctAnswer: { type: 'integer', minimum: 0, maximum: 3 },
+        explanation: { type: 'string' },
+        level: { type: 'string' },
+        type: { type: 'string' },
+      },
+    },
+  };
+  const guardResult = await verifyAndPatchMondai({
+    mondaiList: mondaiListRaw,
+    targetLanguage,
+    schema: mondaiSchema,
+    model: process.env.NINEROUTER_MODEL_REPAIR_PRIMARY || process.env.NINEROUTER_MODEL_GENERATE_PRIMARY || null,
+    maxLoops: 3,
+  });
+  if (!guardResult.success) {
+    const error = new Error(
+      `Language guard failed for chunk ${batchIndex + 1}/${totalBatches} after ${guardResult.loops} loops: ${guardResult.error}`
+    );
+    error.code = 'language_guard_failed';
+    error.status = 502;
+    error.retryable = true;
+    error.languageGuard = {
+      loops: guardResult.loops,
+      error: guardResult.error,
+      issues: guardResult.issues || []
+    };
+    throw error;
+  }
+  console.log(`[LanguageGuard] Chunk ${batchIndex + 1}/${totalBatches} passed after ${guardResult.loops} loops. Provider: ${guardResult.provider}. ${guardResult.guardSummary || ''}`);
+  return {
+    chunkEntries,
+    mondaiList: guardResult.output,
+    meta: {
+      ...generation.meta,
+      languageGuard: {
+        passed: true,
+        loops: guardResult.loops,
+        provider: guardResult.provider,
+        summary: guardResult.guardSummary || null
+      }
+    }
+  };
+}
+
 async function generateMondaiForSlotBatch(params) {
   const {
     examSpec,
@@ -2098,53 +2127,41 @@ async function generateMondaiForSlotBatch(params) {
       mondai: group?.mondai_slots || batchEntries.map((entry) => entry.slot)
     };
   const startMondaiIndex = batchEntries[0]?.slot?.slot_ordinal || 0;
-  const mondaiBatch = batchEntries.map((entry) => entry.mondaiDef);
-  const validateMondaiChunkResult = buildMondaiChunkValidator(mondaiBatch, examSpec, mode);
 
-  const prompt = buildMondaiChunkPrompt(
-    examSpec,
-    mode,
-    promptGroup,
-    0,
-    mondaiBatch,
-    startMondaiIndex,
-    [],
-    learnerHints
-  );
+  const chunks = chunkMondaiBatch(batchEntries, MONDAI_GENERATION_CHUNK_SIZE);
+  const totalBatches = chunks.length;
 
-  const generationRunConfig = getMondaiGenerationRunConfig(mondaiBatch);
-  const generation = await runJsonTask({
-    task: 'generate',
-    prompt,
-    validateResult: validateMondaiChunkResult,
-    buildRepairPrompt: (context) => buildMondaiChunkRepairPrompt({
-      ...context,
+  const chunkResults = await Promise.all(chunks.map((chunkEntries, index) =>
+    generateOneMondaiChunk({
+      chunkEntries,
+      promptGroup,
+      startMondaiIndex: startMondaiIndex + index * MONDAI_GENERATION_CHUNK_SIZE,
       examSpec,
       mode,
-      mondaiBatch
-    }),
-    maxTokens: GENERATE_MAX_TOKENS,
-    temperature: generationRunConfig.temperature,
-    preferredProviders: generationRunConfig.preferredProviders,
-    preferredStageNames: generationRunConfig.preferredStageNames
-  });
+      learnerHints,
+      batchIndex: index,
+      totalBatches
+    })
+  ));
 
-  const mondaiList = Array.isArray(generation?.result?.mondai) ? generation.result.mondai : [];
-  if (mondaiList.length === 0) {
-    throw createTemporaryUnavailableError(new Error('Batch generation returned no mondai'));
+  const unusedMondai = [];
+  for (const { mondaiList, meta } of chunkResults) {
+    for (const mondai of mondaiList) {
+      unusedMondai.push({ mondai, meta });
+    }
   }
 
-  const unusedMondai = mondaiList.slice();
   const generatedAssignments = [];
 
   for (const entry of batchEntries) {
     const expectedMondaiId = String(entry?.mondaiDef?.mondai_id || '').toUpperCase();
-    let matchIndex = unusedMondai.findIndex((mondai) =>
-      String(mondai?.mondai_id || '').toUpperCase() === expectedMondaiId
+    let matchIndex = unusedMondai.findIndex((item) =>
+      String(item?.mondai?.mondai_id || '').toUpperCase() === expectedMondaiId
     );
     if (matchIndex === -1) matchIndex = 0;
 
-    const mondai = unusedMondai.splice(matchIndex, 1)[0];
+    const matched = unusedMondai.splice(matchIndex, 1)[0];
+    const mondai = matched?.mondai;
     if (!mondai) continue;
 
     mondai.mondai_id = entry.mondaiDef.mondai_id;
@@ -2175,8 +2192,9 @@ async function generateMondaiForSlotBatch(params) {
       JSON.stringify({
         mode,
         generated_at: new Date().toISOString(),
-        llm_provider: formatLlmProviderLabel(generation.meta),
-        batch_strategy: `1x${batchEntries.length}`
+        llm_provider: formatLlmProviderLabel(matched.meta),
+        batch_strategy: `${totalBatches}x${MONDAI_GENERATION_CHUNK_SIZE}`,
+        language_guard: matched.meta?.languageGuard || { passed: false }
       })
     ]);
 
@@ -6290,6 +6308,24 @@ async function probeLlmStage(task, stage) {
         maxTokens: 256,
         temperature: 0
       });
+    } else if (stage.provider === '9router') {
+      response = await callNineRouterMultiKey({
+        prompt,
+        model: stage.model,
+        maxTokens: 256,
+        temperature: 0,
+        systemPrompt: stage.systemPrompt,
+        expectJson: true
+      });
+    } else if (stage.provider === 'nim') {
+      response = await callNIM({
+        prompt,
+        model: stage.model,
+        maxTokens: 256,
+        temperature: 0,
+        systemPrompt: stage.systemPrompt,
+        expectJson: true
+      });
     } else {
       response = await callGeminiText({
         prompt,
@@ -6371,7 +6407,33 @@ app.post('/api/admin/llm-healthcheck', async (req, res) => {
       passed: results.filter((item) => item.ok).length,
       failed: results.filter((item) => !item.ok).length
     },
-    results
+    results,
+    keyPool: getPoolStats()
+  });
+});
+
+app.get('/api/admin/llm-healthcheck', async (req, res) => {
+  if (!isAuthorizedAdminRequest(req)) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  const tasks = ['generate', 'repair', 'explain'];
+  const results = [];
+  for (const task of tasks) {
+    const stages = buildProviderStages(task).slice(0, 1);
+    for (const stage of stages) {
+      results.push(await probeLlmStage(task, stage));
+    }
+  }
+  return res.json({
+    ok: true,
+    checkedAt: new Date().toISOString(),
+    summary: {
+      total: results.length,
+      passed: results.filter((item) => item.ok).length,
+      failed: results.filter((item) => !item.ok).length
+    },
+    results,
+    keyPool: getPoolStats()
   });
 });
 
@@ -7346,8 +7408,8 @@ app.post('/api/exam/start', authMiddleware, examStartRateLimiter, examStartGate,
       return res.status(503).json({ error: 'DB unavailable for V2' });
     }
 
-    if (isDemoUserId(userId)) {
-      await cleanupExpiredDemoArtifacts();
+    if (isGuestUserId(userId)) {
+      await cleanupExpiredGuestArtifacts();
     }
 
     const user = await loadUserData(userId, req.user.email);
@@ -7915,6 +7977,9 @@ app.post('/api/exam/prefetch-tts', authMiddleware, async (req, res) => {
 // POST /api/coupon/redeem Proxy
   app.post('/api/coupon/redeem', authMiddleware, async (req, res) => {
     try {
+      if (isGuestUserId(req.user.userId)) {
+        return res.status(403).json({ error: 'GUEST_REQUIRES_ACCOUNT', message: 'Sign in to redeem a coupon.' });
+      }
       const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
       if (!code) return res.status(400).json({ error: 'MISSING_CODE', message: 'Coupon code is required.' });
       const targetUserId = toUserUuid(req.user.userId);
@@ -7984,7 +8049,7 @@ if (require.main === module) {
     app.listen(PORT, () => {
       console.log(`Language Exam Server running on http://localhost:${PORT}`);
       console.log(`DB Mode: ${DB_MODE} (Strict: ${IS_NEON_MODE})`);
-      console.log(`Auth Mode: ${IS_DEMO_MODE ? 'DEMO MODE (no auth required)' : 'Central Introspection: ' + SESSION_INTROSPECT_URL}`);
+      console.log(`Auth Mode: guest sessions${SESSION_INTROSPECT_URL ? ' + central introspection' : ''}`);
       console.log(`Daily Bank: ${DAILY_BANK_ENABLED ? (IS_VERCEL ? 'external-cron/admin endpoint' : 'startup+scheduler enabled') : 'disabled'}`);
       console.log(`Current-Day Rare Warm: ${CURRENT_DAY_RARE_BUCKET_WARM_ENABLED ? (IS_VERCEL ? 'disabled on vercel' : 'enabled') : 'disabled'}`);
     });

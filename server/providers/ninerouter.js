@@ -2,7 +2,14 @@ const { createProviderError } = require('./openrouter');
 
 const DEFAULT_TIMEOUT_MS = Number.parseInt(process.env.NINEROUTER_TIMEOUT_MS || process.env.LLM_TIMEOUT_MS || '120000', 10);
 const DEFAULT_MAX_TOKENS = Number.parseInt(process.env.NINEROUTER_MAX_TOKENS || process.env.LLM_GENERATE_MAX_TOKENS || '16384', 10);
-const DEFAULT_NINEROUTER_BASE = process.env.NINEROUTER_API_BASE || 'https://9r.dasun.app/v1';
+function resolveNineRouterBase() {
+  const fromEnv = String(process.env.NINEROUTER_API_BASE || '').trim();
+  if (fromEnv) return fromEnv;
+  const local = String(process.env.NINEROUTER_LOCAL_URL || '').trim().replace(/\/+$/, '');
+  if (local) return local.endsWith('/v1') ? local : `${local}/v1`;
+  return 'http://192.168.1.183:20128/v1';
+}
+const DEFAULT_NINEROUTER_BASE = resolveNineRouterBase();
 const DEFAULT_NINEROUTER_BASE_URL = DEFAULT_NINEROUTER_BASE.replace(/\/+$/, '');
 
 const CF_ID = process.env.NINEROUTER_CF_ID || '';
@@ -98,7 +105,8 @@ async function callNineRouter(options) {
     timeoutMs = DEFAULT_TIMEOUT_MS,
     fetchImpl = fetch,
     expectJson = true,
-    includeRaw = true
+    includeRaw = true,
+    systemPrompt
   } = options || {};
 
   if (!apiKey) {
@@ -114,9 +122,15 @@ async function callNineRouter(options) {
   const normalizedMaxTokens = Number.parseInt(String(maxTokens), 10) || DEFAULT_MAX_TOKENS;
   const normalizedBaseUrl = String(baseUrl || getNineRouterBaseUrl()).replace(/\/+$/, '');
 
+  const messages = [];
+  if (systemPrompt) {
+    messages.push({ role: 'system', content: String(systemPrompt) });
+  }
+  messages.push({ role: 'user', content: prompt });
+
   const requestBody = {
     model,
-    messages: [{ role: 'user', content: prompt }],
+    messages,
     temperature,
     max_tokens: normalizedMaxTokens
   };
@@ -225,7 +239,7 @@ async function callNineRouter(options) {
 }
 
 async function checkNineRouterHealth() {
-  const apiKey = process.env.NINEROUTER_API_KEY;
+  const apiKey = process.env.NINEROUTER_API_KEY_1 || process.env.NINEROUTER_API_KEY;
   if (!apiKey) return false;
 
   const baseUrl = getNineRouterBaseUrl();

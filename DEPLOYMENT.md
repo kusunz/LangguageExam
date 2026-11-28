@@ -27,13 +27,13 @@ Configure in the Vercel dashboard. Use placeholders only and never commit real v
 | DATABASE_URL | Neon Postgres connection string |
 | ANSWER_HASH_SECRET | openssl rand -hex 32 |
 | WARMUP_SECRET | openssl rand -hex 32 |
-| DEMO_AUTH_SECRET | openssl rand -hex 32 |
+| GUEST_DAILY_CREDITS | 15 |
+| GUEST_RETENTION_DAYS | 7 |
 
 ### Auth (example domain)
 | Variable | Example |
 |---|---|
-| SESSION_INTROSPECT_URL | https://app.example.com/api/internal/session/introspect |
-| DASUN_LOGIN_URL | https://sso.dasun.app/login |
+| PUBLIC_BASE_URL | https://dasun.app |
 | CORS_ORIGIN | https://app.example.com |
 
 ### LLM (NVIDIA NIM - grading/explain primary)
@@ -63,7 +63,7 @@ Tuning (optional defaults in template): `LLM_TIMEOUT_MS`, `BLUEPRINT_GENERATION_
 - `vercel.json` routes `/api/*` and all other paths to the Express handler.
 - Express serves `/exams/*` from `web/public/exams` and the SPA shell from `web/index.html`.
 - Same-origin deploys need no CORS. Set `CORS_ORIGIN`/`CORS_ORIGINS` only when the frontend is hosted elsewhere.
-- Keep `DEMO_AUTH_SECRET` set so demo login works across restarts and scale-out.
+- Guest sessions require Postgres and use `GUEST_DAILY_CREDITS` (default `15`) plus `GUEST_RETENTION_DAYS` (default `7`).
 
 ## 5. Local Development
 
@@ -78,7 +78,7 @@ Copy `.env.local.template` to `server/.env`.
 
 1. `GET /` renders the login screen.
 2. `GET /exams/jlpt_n2.json` returns JSON.
-3. Demo login: `POST /api/user-data` returns `200`.
+3. Guest access: `POST /api/auth/guest` returns `201` and sets `jp_session`; `GET /api/usage` returns the guest quota.
 4. Start a practice exam; the first spec loads without `404`.
 
 ## 7. Daily Warmup & LLM Budget
@@ -106,7 +106,7 @@ This guide explains how to pair and connect any child/mini-app with the central 
 1. Subdomain Mode (Recommended: `exam.dasun.app`):
    - Central session cookies are shared across `.dasun.app` subdomains.
    - Client sends `fetch(url, { credentials: 'include' })`.
-   - Backend forwards the cookie header to `SESSION_INTROSPECT_URL`.
+   - Backend forwards the cookie header to the introspection endpoint derived from `PUBLIC_BASE_URL`.
 
 2. Cross-Domain Mode (Custom Domain: `exam.com`):
    - Unauthenticated users are sent to the mini-app backend `/api/auth/start`.
@@ -117,10 +117,7 @@ This guide explains how to pair and connect any child/mini-app with the central 
 
 ### Environment Configuration (Mini-App Side)
 Set these environment variables on the mini-app hosting environment (e.g. Vercel project settings):
-- `SESSION_INTROSPECT_URL`: Central introspection endpoint (e.g. `https://dasun.app/api/internal/session/introspect`).
-- `DASUN_LOGIN_URL`: Central login portal URL (e.g. `https://dasun.app/login`).
-- `DASUN_AUTHORIZE_URL`: Central OAuth authorize endpoint (e.g. `https://dasun.app/oauth/authorize`).
-- `OAUTH_TOKEN_URL`: Central OAuth token endpoint (e.g. `https://dasun.app/oauth/token`).
+- `PUBLIC_BASE_URL`: Dasun central API base (e.g. `https://dasun.app`). The app derives `/oauth/authorize`, `/oauth/token`, `/api/internal/session/introspect`, and `/logout` from this value.
 - `OAUTH_SERVICE_TOKEN`: Backend-only secret returned once by Dasun admin for this OAuth client.
 - `OAUTH_REDIRECT_URI`: Exact callback URI registered by Dasun admin, including path and port.
 - `CORS_ORIGINS`: Allowed origins list (e.g. `https://exam.dasun.app,https://exam.com`).

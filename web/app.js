@@ -42,7 +42,7 @@
     // ============================================
     const CONFIG = {
         apiBase: '/api',
-        privyAppId: null, // Set from server or use demo mode
+        privyAppId: null, // Set from server when available
         examSpecs: {},
         defaultExam: 'jlpt',
         defaultMode: 'official',
@@ -189,7 +189,7 @@
         State.ttsAudio = null;
 
         // 5. Clear runtime localStorage (NOT settings/preferences)
-        const sessionKeys = ['user', 'app_session_id', 'demo_userData', 'demo_session_started_at'];
+        const sessionKeys = ['user', 'app_session_id', 'guest_userData', 'guest_notebook'];
         sessionKeys.forEach(key => {
             try { localStorage.removeItem(key); } catch (_) { }
         });
@@ -198,20 +198,25 @@
         showScreen('login-screen');
 
         // 7. Re-enable login buttons
-        const demoBtn = document.querySelector('#btn-demo-login');
-        if (demoBtn) {
-            demoBtn.disabled = false;
-            demoBtn.innerHTML = '<i class="fa-solid fa-play"></i> Vào Demo';
+        const guestBtn = document.querySelector('#btn-guest-login');
+        if (guestBtn) {
+            guestBtn.disabled = false;
+            guestBtn.textContent = 'Vào dùng thử';
         }
-        const emailBtn = document.querySelector('#btn-email-login');
-        if (emailBtn) {
-            emailBtn.disabled = false;
-        }
+        syncLoginConsent();
 
         // 8. Hide any loading overlays
         const loader = document.querySelector('#fullscreen-loader');
         if (loader) {
             loader.classList.add('hidden');
+        }
+    }
+
+    function syncLoginConsent() {
+        const consent = document.querySelector('#login-legal-consent');
+        const emailBtn = document.querySelector('#btn-email-login');
+        if (emailBtn) {
+            emailBtn.disabled = !(consent && consent.checked);
         }
     }
 
@@ -347,29 +352,6 @@
         return 'ja-JP'; // fallback
     }
 
-    function getOrCreateDemoBrowserId() {
-        const storageKey = 'demo_browser_id';
-        let browserId = localStorage.getItem(storageKey);
-        if (!browserId) {
-            browserId = (window.crypto?.randomUUID?.() || Math.random().toString(36).slice(2)).replace(/[^a-zA-Z0-9_-]/g, '');
-            localStorage.setItem(storageKey, browserId);
-        }
-        return browserId;
-    }
-
-    function clearExpiredDemoSessionIfNeeded() {
-        const startedAt = localStorage.getItem('demo_session_started_at');
-        if (!startedAt) return;
-
-        const startedMs = new Date(startedAt).getTime();
-        const maxAgeMs = 24 * 60 * 60 * 1000;
-        if (!startedMs || Number.isNaN(startedMs) || (Date.now() - startedMs) < maxAgeMs) return;
-
-        ['user', 'app_session_id', 'demo_userData', 'demo_notebook', 'demo_session_started_at', 'demo_browser_id'].forEach((key) => {
-            try { localStorage.removeItem(key); } catch (_) { }
-        });
-    }
-
     function getCurrentUiLocale() {
         const saved = State.userData?.settings?.uiLanguage;
         if (saved === 'en') return 'en';
@@ -492,11 +474,8 @@
     // ============================================
     const Api = {
         async request(endpoint, options = {}) {
-            const token = State.user?.isDemo ? State.user.token : null;
             const headers = {
-                'Content-Type': 'application/json',
-                'x-demo-session-id': getOrCreateDemoBrowserId(),
-                ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+                'Content-Type': 'application/json'
             };
 
             try {
@@ -533,405 +512,20 @@
             }
         },
 
-        async loginDemo() {
-            const response = await fetch(`${CONFIG.apiBase}/demo-login`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'x-demo-session-id': getOrCreateDemoBrowserId()
-                }
-            });
-
-            if (!response.ok) {
-                const error = await response.json().catch(() => ({ error: response.statusText }));
-                throw new Error(error.error || 'Không thể tạo phiên demo');
-            }
-
-            return response.json();
-        },
-
-        async requestAdmin(endpoint, options = {}) {
-            const secret = options.secret || '';
-            const response = await fetch(`${CONFIG.apiBase}${endpoint}`, {
-                ...options,
-                headers: {
-                    'Content-Type': 'application/json',
-                    ...(secret ? { 'x-warmup-secret': secret } : {}),
-                    ...options.headers
-                },
-                body: options.body ? JSON.stringify(options.body) : undefined
-            });
-
-            if (!response.ok) {
-                const error = await response.json().catch(() => ({ error: response.statusText }));
-                throw new Error(error.error || 'Admin request failed');
-            }
-
-            return response.json();
-        },
-
-        async getMe() {
-            return this.request('/me', { method: 'POST' });
-        },
-
-        async getUsage() {
-            return this.request('/usage', { method: 'GET' });
-        },
-
-        async redeemCoupon(code) {
-            return this.request('/coupon/redeem', { method: 'POST', body: { code } });
-        },
-
-        async getAdminLlmConfig(secret) {
-            return this.requestAdmin('/admin/llm-config', { method: 'GET', secret });
-        },
-
-        async runAdminLlmHealthcheck(secret, tasks = ['generate', 'repair', 'explain']) {
-            return this.requestAdmin('/admin/llm-healthcheck', {
-                method: 'POST',
-                secret,
-                body: { tasks }
-            });
-        },
-
-        async getUserData() {
-            const sessionId = localStorage.getItem('app_session_id');
-            const data = await this.request('/user-data', {
-                method: 'POST',
-                body: { sessionId }
-            });
-
-            // Client-side storage for Demo User
-            if (State.user?.isDemo) {
-                try {
-                    const local = localStorage.getItem('demo_userData');
-                    if (local) {
-                        const parsed = JSON.parse(local);
-                        // Merge local data with server response (which is mostly empty for demo)
-                        return { ...data, ...parsed, sessionId: data.sessionId };
-                    }
-                } catch (e) {
-                    console.error('Error loading demo local data:', e);
-                }
-            }
-
-            if (data.sessionId) {
-                localStorage.setItem('app_session_id', data.sessionId);
-            }
-            return data;
-        },
-
-        async saveUserData(data) {
-            // Client-side storage for Demo User
-            if (State.user?.isDemo) {
-                // Save the FULL current state, as 'data' might be partial
-                if (State.userData) {
-                    localStorage.setItem('demo_userData', JSON.stringify(State.userData));
-                }
-            }
-            return this.request('/user-data', { method: 'PUT', body: data });
-        },
-
-        async gradeTest(test, answers, provider, model = null, instanceKey = null, uiLanguage = getCurrentUiLocale()) {
-            // Set 300s timeout for grading
-            const controller = new AbortController();
-            const id = setTimeout(() => controller.abort(), 300000);
-
-            try {
-                const body = { test, answers, provider, model, uiLanguage };
-                if (instanceKey) body.instanceKey = instanceKey;
-
-                const res = await this.request('/grade-test', {
-                    method: 'POST',
-                    body,
-                    signal: controller.signal
-                });
-                clearTimeout(id);
-                return res;
-            } catch (err) {
-                clearTimeout(id);
-                if (err.name === 'AbortError') {
-                    throw new Error('Chấm điểm quá lâu (timeout). Vui lòng thử lại.');
-                }
-                throw err;
-            }
-        },
-
-        async prepareTtsText(text, language, provider) {
-            return this.request('/prepare-tts-text', {
-                method: 'POST',
-                body: { text, language, provider }
-            });
-        },
-
-        async getTts(text, language, provider, speed = 1.0, voice = null) {
-            const response = await fetch(`${CONFIG.apiBase}/tts`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    ...(State.user?.isDemo && State.user?.token ? { 'Authorization': `Bearer ${State.user.token}` } : {})
-                },
-                body: JSON.stringify({ text, language, provider, speed, voice })
-            });
-
-            if (!response.ok) {
-                throw new Error('TTS generation failed');
-            }
-
-            return response.blob();
-        },
-
-        // ============ V2 API (Pool Architecture) ============
-        async startExamV2(examSpec, mode, setNo) {
-            return this.request('/exam/start', {
-                method: 'POST',
-                body: { examSpec, mode, setNo }
-            });
-        },
-
-        async fetchExamChunk(instanceKey, group_id, want_count = 3, slot_ids = null) {
-            const want = { group_id };
-            if (Array.isArray(slot_ids) && slot_ids.length > 0) {
-                want.slot_ids = slot_ids;
-            } else {
-                want.want_count = want_count;
-            }
-            return this.request('/exam/chunk', {
-                method: 'POST',
-                body: {
-                    instanceKey,
-                    want
-                }
-            });
-        },
-
-        async abandonExam(instanceKey, reason = 'abandoned') {
-            if (!instanceKey) return { success: true, skipped: true };
-            return this.request('/exam/abandon', {
-                method: 'POST',
-                body: { instanceKey, reason }
-            });
-        },
-
-        abandonExamKeepalive(instanceKey, reason = 'tab-close') {
-            if (!instanceKey) return;
-            try {
-                fetch(`${CONFIG.apiBase}/exam/abandon`, {
-                    method: 'POST',
-                    keepalive: true,
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'x-demo-session-id': getOrCreateDemoBrowserId(),
-                        ...(State.user?.isDemo && State.user?.token ? { 'Authorization': `Bearer ${State.user.token}` } : {})
-                    },
-                    body: JSON.stringify({ instanceKey, reason })
-                }).catch(() => { });
-            } catch (_) { }
-        },
-
-        async quickGradeV2(instanceKey, answers) {
-            return this.request('/exam/quickgrade', {
-                method: 'POST',
-                body: { instanceKey, answers }
-            });
-        },
-
-        async saveToNotebook(question, note = '', tags = []) {
-            // Client-side storage for Demo User
-            if (State.user?.isDemo) {
-                try {
-                    const local = localStorage.getItem('demo_notebook') || '[]';
-                    const notebook = JSON.parse(local);
-                    // Generate local ID
-                    const id = question.id || 'demo_' + Date.now();
-                    const entry = {
-                        question_hash: id,
-                        note,
-                        tags,
-                        created_at: new Date().toISOString(),
-                        question: question,
-                        hash: id, // Mimic server response
-                        content: question // Mimic joined query
-                    };
-
-                    // Simple dedupe by hash/id (remove old if exists)
-                    const idx = notebook.findIndex(n => n.question_hash === id);
-                    if (idx >= 0) notebook.splice(idx, 1);
-
-                    notebook.unshift(entry);
-                    localStorage.setItem('demo_notebook', JSON.stringify(notebook));
-                    return { success: true, hash: id };
-                } catch (e) {
-                    console.error('Error saving demo notebook:', e);
-                    throw e;
-                }
-            }
-
-            const token = State.user?.isDemo ? State.user.token : null;
-            const res = await fetch('/api/notebook', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    ...(token ? { 'Authorization': `Bearer ${token}` } : {})
-                },
-                body: JSON.stringify({ question, note, tags })
-            });
-            if (!res.ok) throw new Error('Failed to save to notebook');
-            return await res.json();
-        },
-
-        async removeFromNotebook(question) {
-            // Client-side storage for Demo User
-            if (State.user?.isDemo) {
-                try {
-                    const local = localStorage.getItem('demo_notebook') || '[]';
-                    let notebook = JSON.parse(local);
-                    const id = question.hash || question.question_hash || question.id;
-                    notebook = notebook.filter(n => n.question_hash !== id && n.hash !== id);
-                    localStorage.setItem('demo_notebook', JSON.stringify(notebook));
-                    return { success: true };
-                } catch (e) { console.error('Error removing demo notebook:', e); }
-            }
-
-            const token = State.user?.isDemo ? State.user.token : null;
-            const res = await fetch('/api/notebook', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    ...(token ? { 'Authorization': `Bearer ${token}` } : {})
-                },
-                body: JSON.stringify({ question, action: 'remove' })
-            });
-            if (!res.ok) throw new Error('Failed to remove from notebook');
-            return await res.json();
-        },
-
-        async getNotebook() {
-            // Client-side storage for Demo User
-            if (State.user?.isDemo) {
-                try {
-                    const local = localStorage.getItem('demo_notebook') || '[]';
-                    return { items: JSON.parse(local) };
-                } catch (e) { return { items: [] }; }
-            }
-
-            const token = State.user?.isDemo ? State.user.token : null;
-            const res = await fetch('/api/notebook', {
-                headers: token ? { 'Authorization': `Bearer ${token}` } : {}
-            });
-            if (!res.ok) throw new Error('Failed to fetch notebook');
-            return await res.json();
-        }
-    };
-
-    // ============================================
-    // Auth Module (Privy SDK Integration)
-    // ============================================
-    const Auth = {
-        config: null,
-
-        async init() {
-            try {
-                const configRes = await fetch('/api/config', { credentials: 'include' });
-                this.config = await configRes.json();
-            } catch (err) {
-                console.error('Failed to load config:', err);
-                this.config = { dasunLoginUrl: 'https://sso.dasun.app/login', guestMode: false };
-            }
-
-            clearExpiredDemoSessionIfNeeded();
-
-            // Check if user is already authenticated via cookie/central auth or demo token
-            try {
-                this.showAuthLoading('Đang kiểm tra phiên...');
-                
-                // First see if there's a demo session saved
-                const savedUserStr = localStorage.getItem('user');
-                let savedUser = null;
-                if (savedUserStr) {
-                    try { savedUser = JSON.parse(savedUserStr); } catch(e){}
-                }
-
-                if (savedUser && savedUser.isDemo && savedUser.token) {
-                    // Try to restore demo
-                    State.user = {
-                        email: savedUser.email,
-                        token: savedUser.token,
-                        isDemo: true
-                    };
-                }
-
-                // Call /api/me to verify session
-                const meData = await Api.getMe();
-                
-                // Real or validated demo user
-                const isDemoBackend = this.config?.guestMode || (meData.userId && meData.userId.startsWith('demo:'));
-                if (!State.user) {
-                    State.user = { email: meData.email, isDemo: isDemoBackend };
-                } else if (isDemoBackend) {
-                    State.user.isDemo = true;
-                }
-                State.user.userId = meData.userId;
-                State.user.email = meData.email;
-                
-                if (!State.user.isDemo) {
-                     localStorage.setItem('user', JSON.stringify({ email: State.user.email, isDemo: false }));
-                }
-
-                await this.loadUserData();
-                this.updateUI();
-                showScreen('home-screen');
-            } catch (err) {
-                console.log('Not authenticated or session expired:', err);
-                // Clear state
-                State.user = null;
-                localStorage.removeItem('user');
-                showScreen('login-screen');
-            } finally {
-                this.hideAuthLoading();
-            }
-        },
-
-        showAuthLoading(message) {
-            const loader = $('#fullscreen-loader');
-            const loaderText = $('#fullscreen-loader-text');
-            if (loader && loaderText) {
-                loader.classList.remove('hidden');
-                loaderText.textContent = message || 'Đang tải...';
-            }
-        },
-
-        hideAuthLoading() {
-            const loader = $('#fullscreen-loader');
-            if (loader) loader.classList.add('hidden');
-        },
-
-        async loginWithEmail() {
-            const returnTo = encodeURIComponent(window.location.pathname + window.location.search + window.location.hash);
-            window.location.href = `/api/auth/start?return_to=${returnTo}`;
-        },
-        async loginDemo() {
+        async loginGuest() {
             this.showAuthLoading('Đang bắt đầu dùng thử...');
             try {
-                const demoSession = await Api.loginDemo();
+                const guestSession = await Api.loginGuest();
                 State.user = {
-                    email: demoSession.email || 'demo@example.com',
-                    token: demoSession.token,
-                    isDemo: true
+                    email: guestSession.email || 'guest@localhost',
+                    isGuest: true
                 };
-
-                localStorage.setItem('user', JSON.stringify({
-                    email: State.user.email,
-                    token: State.user.token,
-                    isDemo: true
-                }));
-                localStorage.setItem('demo_session_started_at', new Date().toISOString());
-
+                localStorage.setItem('user', JSON.stringify({ email: State.user.email, isGuest: true }));
                 await this.loadUserData();
                 this.updateUI();
                 showScreen('home-screen');
             } catch (err) {
-                console.error('Demo login failed', err);
+                console.error('Guest login failed', err);
                 showToast('Không thể tạo phiên dùng thử', 'error');
             } finally {
                 this.hideAuthLoading();
@@ -942,8 +536,8 @@
             try {
                 State.userData = await Api.getUserData();
 
-                // Check nickname (Skip for demo user)
-                if (State.userData && State.userData.nickname === null && !State.user.isDemo) {
+                // Check nickname (Skip for guest user)
+                if (State.userData && State.userData.nickname === null && !State.user.isGuest) {
                     this.showNicknameModal();
                 }
 
@@ -1002,6 +596,7 @@
         },
 
         async logout() {
+            const wasGuest = State.user?.isGuest;
             State.user = null;
             State.userData = null;
             State.usage = null;
@@ -1009,10 +604,10 @@
             resetAppState('logout');
 
             try { await fetch('/api/logout', { method: 'POST', credentials: 'include' }); } catch (_) { }
+            if (wasGuest) return;
 
             const returnUrl = encodeURIComponent(window.location.origin + window.location.pathname);
-            const rawBaseUrl = this.config?.dasunLoginUrl || 'https://sso.dasun.app/login';
-            const baseUrl = rawBaseUrl.replace(/\/login\/?$/, '').replace(/\/$/, '');
+            const baseUrl = this.config?.dasunPublicBaseUrl || 'https://dasun.app';
             let logoutUrl = `${baseUrl}/logout?return_to=${returnUrl}`;
 
             const match = document.cookie.match(new RegExp('(^| )dash_csrf_token=([^;]+)'));
@@ -1049,7 +644,7 @@
 
         updateUI() {
             if (!State.user) return;
-            $('#user-email').textContent = State.user.isDemo ? 'Khách (Demo)' : (State.userData?.nickname || State.user.email);
+            $('#user-email').textContent = State.user.isGuest ? 'Khách' : (State.userData?.nickname || State.user.email);
             this.refreshCredits();
         }
     };
@@ -1613,8 +1208,7 @@
                 fetch(`${CONFIG.apiBase}/tts/stream`, {
                     method: 'POST',
                     headers: {
-                        'Content-Type': 'application/json',
-                        ...(State.user?.isDemo && State.user?.token ? { 'Authorization': `Bearer ${State.user.token}` } : {})
+                        'Content-Type': 'application/json'
                     },
                     body: JSON.stringify({ text, language, provider }),
                     signal
@@ -1834,8 +1428,7 @@
                     const response = await fetch(`${CONFIG.apiBase}/tts/stream`, {
                         method: 'POST',
                         headers: {
-                            'Content-Type': 'application/json',
-                            ...(State.user?.isDemo && State.user?.token ? { 'Authorization': `Bearer ${State.user.token}` } : {})
+                            'Content-Type': 'application/json'
                         },
                         body: JSON.stringify({ text, language })
                     });
@@ -5021,8 +4614,13 @@
     function initEventHandlers() {
         // Auth
         $('#btn-email-login').addEventListener('click', () => Auth.loginWithEmail());
+        const legalConsent = $('#login-legal-consent');
+        if (legalConsent) {
+            legalConsent.addEventListener('change', syncLoginConsent);
+            syncLoginConsent();
+        }
 
-        $('#btn-demo-login').addEventListener('click', async (e) => {
+        $('#btn-guest-login').addEventListener('click', async (e) => {
             const btn = e.target.closest('button');
             if (btn.disabled) return;
 
@@ -5031,13 +4629,13 @@
             btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Đang vào...';
 
             try {
-                await Auth.loginDemo();
+                await Auth.loginGuest();
                 // Success will change screen, no need to revert
             } catch (err) {
                 console.error(err);
                 btn.disabled = false;
                 btn.innerHTML = originalText;
-                showToast('Lỗi đăng nhập demo', 'error');
+                showToast('Lỗi bắt đầu dùng thử', 'error');
             }
         });
 

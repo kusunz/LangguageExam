@@ -36,18 +36,37 @@
         <div class="login-card glass">
           <h2>Đăng nhập</h2>
           <p class="login-desc">Đăng nhập để lưu tiến trình và xem lịch sử ôn tập</p>
-          <button id="btn-email-login" class="btn btn-primary btn-lg">
+          <label class="login-consent" for="login-legal-consent">
+            <input id="login-legal-consent" type="checkbox">
+            <span>
+              Tôi đồng ý với
+              <a href="https://dasun.app/privacy" target="_blank" rel="noopener noreferrer">Chính sách bảo mật</a>,
+              <a href="https://dasun.app/terms" target="_blank" rel="noopener noreferrer">Điều khoản</a>
+              và
+              <a href="https://dasun.app/cookies" target="_blank" rel="noopener noreferrer">Chính sách cookie</a>.
+            </span>
+          </label>
+          <button id="btn-email-login" class="btn btn-primary btn-lg" disabled>
             <span class="btn-icon"><i class="fa-solid fa-right-to-bracket"></i></span>
             Đăng nhập với daSun
           </button>
           <div class="login-divider">
             <span>hoặc</span>
           </div>
-          <button id="btn-demo-login" class="btn btn-secondary btn-lg">
-            Dùng thử không đăng nhập
+          <button id="btn-guest-login" class="btn btn-secondary btn-lg">
+            Dùng thử với tư cách khách
           </button>
         </div>
         <p class="login-footer">Đăng nhập hệ sinh thái daSun bằng Privy.io</p>
+        <footer class="site-legal-footer">
+          <p>dasun.app · TP. Hồ Chí Minh · admin@dasun.app</p>
+          <nav aria-label="Pháp lý">
+            <a href="https://dasun.app/privacy" target="_blank" rel="noopener noreferrer">Bảo mật</a>
+            <a href="https://dasun.app/terms" target="_blank" rel="noopener noreferrer">Điều khoản</a>
+            <a href="https://dasun.app/cookies" target="_blank" rel="noopener noreferrer">Cookie</a>
+            <a href="https://dasun.app/refund" target="_blank" rel="noopener noreferrer">Hoàn tiền</a>
+          </nav>
+        </footer>
       </div>
     </section>
 
@@ -234,6 +253,15 @@
           </button>
         </div>
       </main>
+        <footer class="site-legal-footer site-legal-footer--home">
+          <p>dasun.app · TP. Hồ Chí Minh · admin@dasun.app</p>
+          <nav aria-label="Pháp lý">
+            <a href="https://dasun.app/privacy" target="_blank" rel="noopener noreferrer">Bảo mật</a>
+            <a href="https://dasun.app/terms" target="_blank" rel="noopener noreferrer">Điều khoản</a>
+            <a href="https://dasun.app/cookies" target="_blank" rel="noopener noreferrer">Cookie</a>
+            <a href="https://dasun.app/refund" target="_blank" rel="noopener noreferrer">Hoàn tiền</a>
+          </nav>
+        </footer>
     </section>
 
     <!-- Loading Screen -->

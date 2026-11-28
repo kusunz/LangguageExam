@@ -64,6 +64,7 @@ let initPromise = null;
 
 async function ensureCriticalSchema() {
   try { await query("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS plan_key TEXT NOT NULL DEFAULT 'free'"); } catch (e) { }
+  try { await query("CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token)"); } catch (e) { }
   try {
     await query(`
       CREATE TABLE IF NOT EXISTS user_mondai_history (
@@ -154,6 +155,7 @@ async function initDb() {
           expires_at TIMESTAMPTZ NOT NULL
         )`,
         `CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)`,
+        `CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token)`,
         `CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)`,
         `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS plan_key TEXT NOT NULL DEFAULT 'free'`,
 

@@ -1,8 +1,13 @@
 /**
+ * DEPRECATED HTTP duplicate of providers/ninerouter.js.
+ * Canonical chat-completions path: ninerouter.js + ninerouter-pool.js.
+ * NineRouterProvider is kept as a future-feature for local <-> public Cloudflare fallback.
+ *
  * 9Router Provider - Supports both local and public endpoints
  * Local: http://192.168.1.183:20128 (VM) - Bearer token auth
  * Public: https://9r.dasun.app - Cloudflare Access + Bearer token auth
  */
+
 
 // const { callLlmApi } = require('../utils/llm-api'); // REMOVED - using native fetch
 
@@ -156,11 +161,3 @@ class NineRouterProvider {
 }
 
 module.exports = { NineRouterProvider };
-
-// Backward compatibility function
-async function callNineRouter(params) {
-  const provider = new NineRouterProvider();
-  return provider.callWithFallback(params);
-}
-
-module.exports.callNineRouter = callNineRouter;

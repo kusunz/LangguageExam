@@ -1,4 +1,3 @@
-const { callOpenRouter } = require("./openrouter");
 // OpenRouter daily budget guard (protects accounts with a per-day request cap)
 const OPENROUTER_DAILY_MAX = Number.parseInt(
   process.env.OPENROUTER_DAILY_MAX || '1000',
@@ -26,26 +25,10 @@ function markOpenRouterCall() {
   return openRouterDailyUsed;
 }
 
-const {
-  DEFAULT_GEMINI_MODEL_FALLBACK,
-  DEFAULT_GEMINI_MODEL_FALLBACK_COMPAT,
-  callGeminiText,
-  getGeminiTextKeyStages
-} = require("./gemini");
-const { callNIM } = require("./nim");
-const { NineRouterProvider, callNineRouter } = require("./9router");
+const { getGeminiTextKeyStages } = require("./gemini");
+const { callLLMWithFallback } = require("./fallback-chain");
 const { getRoleConfig } = require("./prompt-roles");
 const { parsePositiveInt } = require("./provider-utils");
-
-// Initialize 9Router provider with Cloudflare support
-const nineRouterProvider = new NineRouterProvider({
-  localUrl: process.env.NINEROUTER_LOCAL_URL,
-  publicUrl: process.env.NINEROUTER_PUBLIC_URL,
-  apiKey: process.env.NINEROUTER_API_KEY,
-  cfClientId: process.env.CF_ACCESS_CLIENT_ID,
-  cfClientSecret: process.env.CF_ACCESS_CLIENT_SECRET,
-  usePublic: process.env.NINEROUTER_USE_PUBLIC === 'true'
-});
 
 const TEMPORARY_UNAVAILABLE_PAYLOAD = {
   error: "llm_temporarily_unavailable",
@@ -196,29 +179,46 @@ function markStageCooldown(stage, error) {
   return entry;
 }
 
+function envModel(name) {
+  const value = String(process.env[name] || "").trim();
+  return value || null;
+}
+
 function getTaskModels() {
   return {
     generate: {
-      openrouterPrimary: process.env.OPENROUTER_MODEL_GENERATE_PRIMARY || "google/gemma-4-31b-it:free",
-      openrouterSecondary: process.env.OPENROUTER_MODEL_GENERATE_SECONDARY || "openai/gpt-oss-20b:free",
-      openrouterTertiary: process.env.OPENROUTER_MODEL_GENERATE_TERTIARY || "nvidia/nemotron-3-ultra-550b-a55b:free",
-      nimPrimary: process.env.NIM_MODEL_GENERATE_PRIMARY || process.env.NIM_MODEL_PRIMARY || "openai/gpt-oss-120b",
-      nimSecondary: process.env.NIM_MODEL_GENERATE_SECONDARY || process.env.NIM_MODEL_SECONDARY || "nvidia/nemotron-3-ultra",
-      nimTertiary: process.env.NIM_MODEL_GENERATE_TERTIARY || process.env.NIM_MODEL_TERTIARY || "nvidia/nemotron-3-super",
-      geminiFallback: process.env.GEMINI_MODEL_GENERATE_FALLBACK || process.env.GEMINI_MODEL_FALLBACK || "gemini-3.1-flash-lite"
+      ninerouterPrimary: envModel("NINEROUTER_MODEL_GENERATE_PRIMARY"),
+      ninerouterSecondary: envModel("NINEROUTER_MODEL_GENERATE_SECONDARY"),
+      openrouterPrimary: envModel("OPENROUTER_MODEL_GENERATE_PRIMARY"),
+      openrouterSecondary: envModel("OPENROUTER_MODEL_GENERATE_SECONDARY"),
+      openrouterTertiary: envModel("OPENROUTER_MODEL_GENERATE_TERTIARY"),
+      nimPrimary: envModel("NIM_MODEL_GENERATE_PRIMARY") || envModel("NIM_MODEL_PRIMARY"),
+      nimSecondary: envModel("NIM_MODEL_GENERATE_SECONDARY") || envModel("NIM_MODEL_SECONDARY"),
+      nimTertiary: envModel("NIM_MODEL_GENERATE_TERTIARY") || envModel("NIM_MODEL_TERTIARY"),
+      geminiFallback: envModel("GEMINI_MODEL_GENERATE_FALLBACK") || envModel("GEMINI_MODEL_FALLBACK"),
+      geminiFallbackCompat: envModel("GEMINI_MODEL_GENERATE_FALLBACK_COMPAT") || envModel("GEMINI_MODEL_FALLBACK_COMPAT")
     },
     repair: {
-      openrouterPrimary: process.env.OPENROUTER_MODEL_REPAIR_PRIMARY || "google/gemma-4-31b-it:free",
-      openrouterSecondary: process.env.OPENROUTER_MODEL_REPAIR_SECONDARY || "openai/gpt-oss-20b:free",
-      nimSecondary: process.env.NIM_MODEL_REPAIR_SECONDARY || "nvidia/nemotron-3.5-lightning-30b-a3b"
+      ninerouterPrimary: envModel("NINEROUTER_MODEL_REPAIR_PRIMARY"),
+      ninerouterSecondary: envModel("NINEROUTER_MODEL_REPAIR_SECONDARY"),
+      openrouterPrimary: envModel("OPENROUTER_MODEL_REPAIR_PRIMARY"),
+      openrouterSecondary: envModel("OPENROUTER_MODEL_REPAIR_SECONDARY"),
+      nimPrimary: envModel("NIM_MODEL_REPAIR_PRIMARY") || envModel("NIM_MODEL_GENERATE_PRIMARY") || envModel("NIM_MODEL_PRIMARY"),
+      nimSecondary: envModel("NIM_MODEL_REPAIR_SECONDARY") || envModel("NIM_MODEL_GENERATE_SECONDARY") || envModel("NIM_MODEL_SECONDARY"),
+      geminiFallback: envModel("GEMINI_MODEL_REPAIR_FALLBACK") || envModel("GEMINI_MODEL_FALLBACK"),
+      geminiFallbackCompat: envModel("GEMINI_MODEL_REPAIR_FALLBACK_COMPAT") || envModel("GEMINI_MODEL_FALLBACK_COMPAT")
     },
     explain: {
-      openrouterPrimary: process.env.OPENROUTER_MODEL_EXPLAIN_PRIMARY || "google/gemma-4-31b-it:free",
-      openrouterSecondary: process.env.OPENROUTER_MODEL_EXPLAIN_SECONDARY || "openai/gpt-oss-20b:free",
-      openrouterTertiary: process.env.OPENROUTER_MODEL_EXPLAIN_TERTIARY || "nvidia/nemotron-3.5-lightning:free",
-      nimPrimary: process.env.NIM_MODEL_PRIMARY || "openai/gpt-oss-120b",
-      nimSecondary: process.env.NIM_MODEL_SECONDARY || "nvidia/nemotron-3-ultra",
-      nimTertiary: process.env.NIM_MODEL_TERTIARY || "nvidia/nemotron-3.5-lightning-30b-a3b"
+      ninerouterPrimary: envModel("NINEROUTER_MODEL_EXPLAIN_PRIMARY") || envModel("NINEROUTER_MODEL_GENERATE_PRIMARY"),
+      ninerouterSecondary: envModel("NINEROUTER_MODEL_EXPLAIN_SECONDARY") || envModel("NINEROUTER_MODEL_GENERATE_SECONDARY"),
+      openrouterPrimary: envModel("OPENROUTER_MODEL_EXPLAIN_PRIMARY"),
+      openrouterSecondary: envModel("OPENROUTER_MODEL_EXPLAIN_SECONDARY"),
+      openrouterTertiary: envModel("OPENROUTER_MODEL_EXPLAIN_TERTIARY"),
+      nimPrimary: envModel("NIM_MODEL_EXPLAIN_PRIMARY") || envModel("NIM_MODEL_PRIMARY") || envModel("NIM_MODEL_GENERATE_PRIMARY"),
+      nimSecondary: envModel("NIM_MODEL_EXPLAIN_SECONDARY") || envModel("NIM_MODEL_SECONDARY") || envModel("NIM_MODEL_GENERATE_SECONDARY"),
+      nimTertiary: envModel("NIM_MODEL_EXPLAIN_TERTIARY") || envModel("NIM_MODEL_TERTIARY") || envModel("NIM_MODEL_GENERATE_TERTIARY"),
+      geminiFallback: envModel("GEMINI_MODEL_EXPLAIN_FALLBACK") || envModel("GEMINI_MODEL_FALLBACK"),
+      geminiFallbackCompat: envModel("GEMINI_MODEL_EXPLAIN_FALLBACK_COMPAT") || envModel("GEMINI_MODEL_FALLBACK_COMPAT")
     }
   };
 }
@@ -230,69 +230,47 @@ function buildProviderStages(taskName) {
   const roleConfig = getRoleConfig(taskName);
   const stages = [];
 
-  // ============================================================
-  // FALLBACK CHAIN: 9router (primary) -> OpenRouter (secondary) -> NIM (tertiary) -> Gemini (final)
-  // ============================================================
-  
-  // PRIMARY: 9Router (try local first, then public with Cloudflare)
-  // Uses 9Router's routing to multiple providers
-  if (taskConfig.nimPrimary || taskConfig.openrouterPrimary) {
-    const primaryModel = taskName === 'generate' || taskName === 'explain' 
-      ? (taskConfig.nimPrimary || taskConfig.openrouterPrimary)
-      : taskConfig.openrouterPrimary;
-    
-    if (primaryModel) {
-      stages.push({
-        name: '9router-primary',
-        provider: '9router',
-        model: primaryModel,
-        repairModel: repairConfig.openrouterPrimary || repairConfig.nimSecondary,
-        useReasoning: false,
-        jsonFormat: false,
-        systemPrompt: roleConfig.system,
-        temperature: roleConfig.temperature,
-        maxTokens: roleConfig.maxTokens
-      });
-    }
+  if (taskConfig.ninerouterPrimary) {
+    stages.push({
+      name: '9router-primary',
+      provider: '9router',
+      model: taskConfig.ninerouterPrimary,
+      repairModel: repairConfig.ninerouterPrimary || repairConfig.ninerouterSecondary || taskConfig.ninerouterPrimary,
+      useReasoning: false,
+      jsonFormat: true,
+      systemPrompt: roleConfig.system,
+      temperature: roleConfig.temperature,
+      maxTokens: roleConfig.maxTokens
+    });
+  }
+  if (taskConfig.ninerouterSecondary) {
+    stages.push({
+      name: '9router-secondary',
+      provider: '9router',
+      model: taskConfig.ninerouterSecondary,
+      repairModel: repairConfig.ninerouterPrimary || repairConfig.ninerouterSecondary || taskConfig.ninerouterSecondary,
+      useReasoning: false,
+      jsonFormat: true,
+      systemPrompt: roleConfig.system,
+      temperature: roleConfig.temperature,
+      maxTokens: roleConfig.maxTokens
+    });
   }
 
-  // SECONDARY: OpenRouter (includes JSON-native models for better JSON support)
   if (process.env.OPENROUTER_API_KEY) {
-    const isFreeModel = (model) => model && model.includes(":free");
-    
-    if (taskConfig.openrouterPrimary) {
-      const primaryIsFree = isFreeModel(taskConfig.openrouterPrimary);
+    const isFreeModel = (model) => model && model.includes(':free');
+    for (const [name, model, repairModel] of [
+      ['openrouter-primary', taskConfig.openrouterPrimary, repairConfig.openrouterPrimary],
+      ['openrouter-secondary', taskConfig.openrouterSecondary, repairConfig.openrouterSecondary],
+      ['openrouter-tertiary', taskConfig.openrouterTertiary, repairConfig.openrouterSecondary]
+    ]) {
+      if (!model) continue;
       stages.push({
-        name: "openrouter-primary",
-        provider: "openrouter",
-        model: taskConfig.openrouterPrimary,
-        repairModel: repairConfig.openrouterPrimary,
-        useReasoning: primaryIsFree,
-        systemPrompt: roleConfig.system,
-        temperature: roleConfig.temperature,
-        maxTokens: roleConfig.maxTokens
-      });
-    }
-    if (taskConfig.openrouterSecondary) {
-      const secondaryIsFree = isFreeModel(taskConfig.openrouterSecondary);
-      stages.push({
-        name: "openrouter-secondary",
-        provider: "openrouter",
-        model: taskConfig.openrouterSecondary,
-        repairModel: repairConfig.openrouterSecondary,
-        useReasoning: secondaryIsFree,
-        systemPrompt: roleConfig.system,
-        temperature: roleConfig.temperature,
-        maxTokens: roleConfig.maxTokens
-      });
-    }
-    if (taskConfig.openrouterRouter) {
-      stages.push({
-        name: "openrouter-router",
-        provider: "openrouter",
-        model: taskConfig.openrouterRouter,
-        repairModel: repairConfig.openrouterSecondary,
-        useReasoning: false,
+        name,
+        provider: 'openrouter',
+        model,
+        repairModel: repairModel || model,
+        useReasoning: isFreeModel(model),
         systemPrompt: roleConfig.system,
         temperature: roleConfig.temperature,
         maxTokens: roleConfig.maxTokens
@@ -300,28 +278,26 @@ function buildProviderStages(taskName) {
     }
   }
 
-  // TERTIARY: NIM Direct (direct NIM via https://integrate.api.nvidia.com/v1)
-  // Fallback if both 9Router and OpenRouter fail. NIM models don't support structured JSON natively,
-  // so extractJsonFragment + repair fallback is used for JSON parsing.
-  if (taskConfig.nimPrimary) {
+  const hasNimApiKey = Boolean(process.env.NIM_API_KEY || process.env.NVIDIA_API_KEY);
+  if (hasNimApiKey && taskConfig.nimPrimary) {
     stages.push({
       name: 'nim-primary',
       provider: 'nim',
       model: taskConfig.nimPrimary,
-      repairModel: repairConfig.nimSecondary, // JSON-capable NIM repair (nemotron-3.5-lightning)
+      repairModel: repairConfig.nimPrimary || repairConfig.nimSecondary || taskConfig.nimPrimary,
       useReasoning: false,
-      jsonFormat: false, // NIM models: text output, need extraction
+      jsonFormat: false,
       systemPrompt: roleConfig.system,
       temperature: roleConfig.temperature,
       maxTokens: roleConfig.maxTokens
     });
   }
-  if (taskConfig.nimSecondary && (taskName === 'explain' || taskName === 'generate')) {
+  if (hasNimApiKey && taskConfig.nimSecondary && (taskName === 'explain' || taskName === 'generate')) {
     stages.push({
       name: 'nim-secondary',
       provider: 'nim',
       model: taskConfig.nimSecondary,
-      repairModel: repairConfig.nimSecondary,
+      repairModel: repairConfig.nimPrimary || repairConfig.nimSecondary || taskConfig.nimSecondary,
       useReasoning: false,
       jsonFormat: false,
       systemPrompt: roleConfig.system,
@@ -329,12 +305,12 @@ function buildProviderStages(taskName) {
       maxTokens: roleConfig.maxTokens
     });
   }
-  if (taskConfig.nimTertiary && taskName === 'explain') {
+  if (hasNimApiKey && taskConfig.nimTertiary && taskName === 'explain') {
     stages.push({
       name: 'nim-tertiary',
       provider: 'nim',
       model: taskConfig.nimTertiary,
-      repairModel: repairConfig.nimSecondary,
+      repairModel: repairConfig.nimPrimary || repairConfig.nimSecondary || taskConfig.nimTertiary,
       useReasoning: false,
       jsonFormat: false,
       systemPrompt: roleConfig.system,
@@ -343,29 +319,26 @@ function buildProviderStages(taskName) {
     });
   }
 
-  // FINAL FALLBACK: Gemini
   const geminiStages = getGeminiTextKeyStages();
-  for (const keyStage of geminiStages) {
-    stages.push({
-      name: keyStage.name,
-      provider: "gemini",
-      model: DEFAULT_GEMINI_MODEL_FALLBACK,
-      repairModel: DEFAULT_GEMINI_MODEL_FALLBACK,
-      apiKey: process.env.GEMINI_API_KEY_A
-    });
+  if (taskConfig.geminiFallback) {
+    for (const keyStage of geminiStages) {
+      stages.push({
+        name: keyStage.name,
+        provider: 'gemini',
+        model: taskConfig.geminiFallback,
+        repairModel: taskConfig.geminiFallback,
+        apiKey: keyStage.apiKey
+      });
+    }
   }
-
-  if (
-    DEFAULT_GEMINI_MODEL_FALLBACK_COMPAT &&
-    DEFAULT_GEMINI_MODEL_FALLBACK_COMPAT !== DEFAULT_GEMINI_MODEL_FALLBACK
-  ) {
+  if (taskConfig.geminiFallbackCompat && taskConfig.geminiFallbackCompat !== taskConfig.geminiFallback) {
     for (const keyStage of geminiStages) {
       stages.push({
         name: `${keyStage.name}-compat`,
-        provider: "gemini",
-        model: DEFAULT_GEMINI_MODEL_FALLBACK_COMPAT,
-        repairModel: DEFAULT_GEMINI_MODEL_FALLBACK_COMPAT,
-        apiKey: process.env.GEMINI_API_KEY_A
+        provider: 'gemini',
+        model: taskConfig.geminiFallbackCompat,
+        repairModel: taskConfig.geminiFallbackCompat,
+        apiKey: keyStage.apiKey
       });
     }
   }
@@ -602,35 +575,22 @@ function traceLLM(stageName, model, prompt, responseText, ms) {
 }
 
 async function invokeStage(stage, prompt, options) {
-  const requestOptions = {
+  const start = Date.now();
+  const result = await callLLMWithFallback({
+    stages: [stage],
+    stage: stage.name,
     prompt,
-    model: stage.model,
     maxTokens: options.maxTokens,
     temperature: options.temperature,
     timeoutMs: options.timeoutMs,
     reasoning: options.reasoning,
     fetchImpl: options.fetchImpl,
     includeRaw: options.includeRaw,
-    useReasoning: stage.useReasoning,
-    systemPrompt: stage.systemPrompt
-  };
-
-  const start = Date.now();
-  let result;
-  if (stage.provider === "openrouter") {
-    result = await callOpenRouter(requestOptions);
-  } else if (stage.provider === "9router") {
-    result = await nineRouterProvider.callWithFallback(requestOptions);
-  } else if (stage.provider === "nim") {
-    // NIM models don't support structured JSON output natively
-    // We rely on extractJsonFragment in parseAndValidateJson
-    result = await callNIM(requestOptions);
-  } else {
-    result = await callGeminiText({
-      ...requestOptions,
-      apiKey: process.env.GEMINI_API_KEY_A
-    });
-  }
+    expectJson: stage.jsonFormat !== false,
+    geminiApiKey: process.env.GEMINI_API_KEY_A,
+    useStageGeminiApiKey: false,
+    annotateResult: false
+  });
   
   traceLLM(stage.name, stage.model, prompt, result.text, Date.now() - start);
   return result;
