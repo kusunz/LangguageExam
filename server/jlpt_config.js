@@ -132,6 +132,93 @@ const EXAM_CONFIGS = {
     }
 };
 
+// ===== JLPT deterministic scoring =====
+// Official section maxima: N1-N3 split into three 60-point sections;
+// N4-N5 combine language knowledge and reading into one 120-point section.
+const JLPT_SECTION_MAX = {
+    N1: { language_knowledge: 60, reading: 60, listening: 60 },
+    N2: { language_knowledge: 60, reading: 60, listening: 60 },
+    N3: { language_knowledge: 60, reading: 60, listening: 60 },
+    N4: { language_reading: 120, listening: 60 },
+    N5: { language_reading: 120, listening: 60 }
+};
+
+const JLPT_PASS_MARK = { N1: 100, N2: 90, N3: 95, N4: 90, N5: 80 };
+
+// Sectional minimum: 19/60 for every 60-point section, 38/120 for the combined one.
+const JLPT_SECTION_MIN = { language_knowledge: 19, reading: 19, listening: 19, language_reading: 38 };
+
+const JLPT_SECTION_LABELS = {
+    language_knowledge: { vi: 'Kien thuc ngon ngu', en: 'Language knowledge' },
+    reading: { vi: 'Doc hieu', en: 'Reading' },
+    language_reading: { vi: 'Kien thuc ngon ngu & Doc hieu', en: 'Language knowledge & Reading' },
+    listening: { vi: 'Nghe hieu', en: 'Listening' }
+};
+
+function isJlptExamId(examId) {
+    return /^jlpt/i.test(String(examId || ''));
+}
+
+// Items carry a mondai type and an exam group; map them onto official sections.
+function jlptSectionForItem(item) {
+    const type = String(item?.type || '').toLowerCase();
+    const group = String(item?.group_id || '').toLowerCase();
+    if (group === 'listening' || type.startsWith('listening')) return 'listening';
+    if (group === 'reading' || type.startsWith('reading_')) return 'reading';
+    return 'language_knowledge';
+}
+
+function scoreJlpt({ examId, level, mode, items }) {
+    const lv = String(level || '').toUpperCase();
+    const sectionMax = JLPT_SECTION_MAX[lv];
+    if (!isJlptExamId(examId) || !sectionMax || !Array.isArray(items)) return null;
+
+    const buckets = {};
+    Object.keys(sectionMax).forEach((key) => { buckets[key] = { correct: 0, total: 0 }; });
+
+    items.forEach((item) => {
+        let key = jlptSectionForItem(item);
+        if (!buckets[key]) key = 'language_reading';
+        if (!buckets[key]) return;
+        buckets[key].total += 1;
+        if (item.is_correct) buckets[key].correct += 1;
+    });
+
+    const officialMode = String(mode || '').toLowerCase() === 'official';
+    const sections = Object.keys(sectionMax).map((key) => {
+        const max = sectionMax[key];
+        const { correct, total } = buckets[key];
+        const score = total > 0 ? Math.round((correct / total) * max) : 0;
+        const minRequired = JLPT_SECTION_MIN[key];
+        return {
+            key,
+            label_vi: JLPT_SECTION_LABELS[key].vi,
+            label_en: JLPT_SECTION_LABELS[key].en,
+            correct,
+            total,
+            score,
+            max,
+            min_required: minRequired,
+            passed: total > 0 ? score >= minRequired : false
+        };
+    });
+
+    const totalScore = sections.reduce((sum, section) => sum + section.score, 0);
+    const passMark = JLPT_PASS_MARK[lv];
+    const complete = sections.every((section) => section.total > 0);
+    return {
+        applicable: true,
+        level: lv,
+        mode: mode || null,
+        is_practice_estimate: true,
+        total_score: totalScore,
+        total_max: 180,
+        pass_mark: passMark,
+        passed: officialMode && complete ? totalScore >= passMark && sections.every((section) => section.passed) : null,
+        sections
+    };
+}
+
 // Returns the config block for a given exam type (defaults to JLPT when unknown).
 function getExamConfig(examType = 'jlpt') {
     const key = String(examType || 'jlpt').trim().toLowerCase();
@@ -151,6 +238,10 @@ module.exports = {
     HSK_TYPE_TITLES,
     // Generic
     EXAM_CONFIGS,
-    getExamConfig
+    getExamConfig,
+    // Deterministic JLPT scoring
+    JLPT_SECTION_MAX,
+    JLPT_PASS_MARK,
+    scoreJlpt
 };
 

@@ -513,6 +513,245 @@
         },
 
         async loginGuest() {
+            return this.request('/auth/guest', { method: 'POST' });
+        },
+
+        async requestAdmin(endpoint, options = {}) {
+            const secret = options.secret || '';
+            const response = await fetch(`${CONFIG.apiBase}${endpoint}`, {
+                credentials: 'include',
+                ...options,
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(secret ? { 'x-warmup-secret': secret } : {}),
+                    ...options.headers
+                },
+                body: options.body ? JSON.stringify(options.body) : undefined
+            });
+
+            if (!response.ok) {
+                const error = await response.json().catch(() => ({ error: response.statusText }));
+                throw new Error(error.error || 'Admin request failed');
+            }
+
+            return response.json();
+        },
+
+        async getMe() {
+            return this.request('/me', { method: 'POST' });
+        },
+
+        async getUsage() {
+            return this.request('/usage', { method: 'GET' });
+        },
+
+        async redeemCoupon(code) {
+            return this.request('/coupon/redeem', { method: 'POST', body: { code } });
+        },
+
+        async getAdminLlmConfig(secret) {
+            return this.requestAdmin('/admin/llm-config', { method: 'GET', secret });
+        },
+
+        async runAdminLlmHealthcheck(secret, tasks = ['generate', 'repair', 'explain']) {
+            return this.requestAdmin('/admin/llm-healthcheck', {
+                method: 'POST',
+                secret,
+                body: { tasks }
+            });
+        },
+
+        async getUserData() {
+            const sessionId = localStorage.getItem('app_session_id');
+            const data = await this.request('/user-data', {
+                method: 'POST',
+                body: { sessionId }
+            });
+
+            if (data.sessionId) {
+                localStorage.setItem('app_session_id', data.sessionId);
+            }
+            return data;
+        },
+
+        async saveUserData(data) {
+            return this.request('/user-data', { method: 'PUT', body: data });
+        },
+
+        async gradeTest(test, answers, provider, model = null, instanceKey = null, uiLanguage = getCurrentUiLocale()) {
+            const controller = new AbortController();
+            const id = setTimeout(() => controller.abort(), 300000);
+
+            try {
+                const body = { test, answers, provider, model, uiLanguage };
+                if (instanceKey) body.instanceKey = instanceKey;
+
+                const res = await this.request('/grade-test', {
+                    method: 'POST',
+                    body,
+                    signal: controller.signal
+                });
+                clearTimeout(id);
+                return res;
+            } catch (err) {
+                clearTimeout(id);
+                if (err.name === 'AbortError') {
+                    throw new Error('Chấm điểm quá lâu (timeout). Vui lòng thử lại.');
+                }
+                throw err;
+            }
+        },
+
+        async prepareTtsText(text, language, provider) {
+            return this.request('/prepare-tts-text', {
+                method: 'POST',
+                body: { text, language, provider }
+            });
+        },
+
+        async getTts(text, language, provider, speed = 1.0, voice = null) {
+            const response = await fetch(`${CONFIG.apiBase}/tts`, {
+                method: 'POST',
+                credentials: 'include',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ text, language, provider, speed, voice })
+            });
+
+            if (!response.ok) {
+                throw new Error('TTS generation failed');
+            }
+
+            return response.blob();
+        },
+
+        async startExamV2(examSpec, mode, setNo) {
+            return this.request('/exam/start', {
+                method: 'POST',
+                body: { examSpec, mode, setNo }
+            });
+        },
+
+        async fetchExamChunk(instanceKey, group_id, want_count = 3, slot_ids = null) {
+            const want = { group_id };
+            if (Array.isArray(slot_ids) && slot_ids.length > 0) {
+                want.slot_ids = slot_ids;
+            } else {
+                want.want_count = want_count;
+            }
+            return this.request('/exam/chunk', {
+                method: 'POST',
+                body: { instanceKey, want }
+            });
+        },
+
+        async abandonExam(instanceKey, reason = 'abandoned') {
+            if (!instanceKey) return { success: true, skipped: true };
+            return this.request('/exam/abandon', {
+                method: 'POST',
+                body: { instanceKey, reason }
+            });
+        },
+
+        abandonExamKeepalive(instanceKey, reason = 'tab-close') {
+            if (!instanceKey) return;
+            try {
+                fetch(`${CONFIG.apiBase}/exam/abandon`, {
+                    method: 'POST',
+                    keepalive: true,
+                    credentials: 'include',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ instanceKey, reason })
+                }).catch(() => { });
+            } catch (_) { }
+        },
+
+        async quickGradeV2(instanceKey, answers) {
+            return this.request('/exam/quickgrade', {
+                method: 'POST',
+                body: { instanceKey, answers }
+            });
+        },
+
+        async saveToNotebook(question, note = '', tags = []) {
+            return this.request('/notebook', {
+                method: 'POST',
+                body: { question, note, tags }
+            });
+        },
+
+        async removeFromNotebook(question) {
+            return this.request('/notebook', {
+                method: 'POST',
+                body: { question, action: 'remove' }
+            });
+        },
+
+        async getNotebook() {
+            return this.request('/notebook', { method: 'GET' });
+        }
+    };
+
+    // ============================================
+    // Auth Module
+    // ============================================
+    const Auth = {
+        config: null,
+
+        async init() {
+            try {
+                const configRes = await fetch(`${CONFIG.apiBase}/config`, { credentials: 'include' });
+                if (!configRes.ok) throw new Error('Failed to load config');
+                this.config = await configRes.json();
+            } catch (err) {
+                console.error('Failed to load config:', err);
+                this.config = { guestMode: true };
+            }
+
+            try {
+                this.showAuthLoading('Đang kiểm tra phiên...');
+                const meData = await Api.getMe();
+                State.user = {
+                    userId: meData.userId,
+                    email: meData.email,
+                    isGuest: Boolean(meData.isGuest)
+                };
+                localStorage.setItem('user', JSON.stringify({
+                    email: State.user.email,
+                    isGuest: State.user.isGuest
+                }));
+                await this.loadUserData();
+                this.updateUI();
+                showScreen('home-screen');
+            } catch (err) {
+                console.log('Not authenticated or session expired:', err);
+                State.user = null;
+                localStorage.removeItem('user');
+                showScreen('login-screen');
+            } finally {
+                this.hideAuthLoading();
+            }
+        },
+
+        showAuthLoading(message) {
+            const loader = $('#fullscreen-loader');
+            const loaderText = $('#fullscreen-loader-text');
+            if (loader && loaderText) {
+                loader.classList.remove('hidden');
+                loaderText.textContent = message || 'Đang tải...';
+            }
+        },
+
+        hideAuthLoading() {
+            const loader = $('#fullscreen-loader');
+            if (loader) loader.classList.add('hidden');
+        },
+
+        async loginWithEmail() {
+            const returnTo = encodeURIComponent(window.location.pathname + window.location.search + window.location.hash);
+            window.location.href = `/api/auth/start?return_to=${returnTo}`;
+        },
+
+        async loginGuest() {
             this.showAuthLoading('Đang bắt đầu dùng thử...');
             try {
                 const guestSession = await Api.loginGuest();
@@ -527,6 +766,7 @@
             } catch (err) {
                 console.error('Guest login failed', err);
                 showToast('Không thể tạo phiên dùng thử', 'error');
+                throw err;
             } finally {
                 this.hideAuthLoading();
             }
@@ -606,16 +846,18 @@
             try { await fetch('/api/logout', { method: 'POST', credentials: 'include' }); } catch (_) { }
             if (wasGuest) return;
 
-            const returnUrl = encodeURIComponent(window.location.origin + window.location.pathname);
-            const baseUrl = this.config?.dasunPublicBaseUrl || 'https://dasun.app';
-            let logoutUrl = `${baseUrl}/logout?return_to=${returnUrl}`;
+            const baseUrl = this.config?.dasunPublicBaseUrl;
+            if (!baseUrl) return;
+
+            const logoutUrl = new URL('/logout', baseUrl);
+            logoutUrl.searchParams.set('return_to', window.location.origin + window.location.pathname);
 
             const match = document.cookie.match(new RegExp('(^| )dash_csrf_token=([^;]+)'));
             if (match) {
-                logoutUrl += '&logout_token=' + match[2];
+                logoutUrl.searchParams.set('logout_token', match[2]);
             }
 
-            window.location.href = logoutUrl;
+            window.location.href = logoutUrl.toString();
         },
 
         async refreshCredits() {
@@ -3410,7 +3652,8 @@
                 mode: State.currentMode,
                 score: feedback.score_summary?.total_score ?? feedback.summary?.score_total,
                 maxScore: feedback.score_summary?.max_score ?? feedback.summary?.score_max,
-                weakTags: feedback.score_summary?.weak_tags ?? feedback.summary?.weak_tags
+                weakTags: feedback.score_summary?.weak_tags ?? feedback.summary?.weak_tags,
+                jlpt: feedback.score_summary?.jlpt ?? null
             });
 
             // Add mistakes to mistake book (with optimized context)
@@ -3672,6 +3915,41 @@
                     row.append(labelSpan, scoreSpan);
                     return row;
                 });
+
+            const jlpt = scoreSummary.jlpt;
+            if (jlpt?.is_practice_estimate) {
+                const estimateRow = document.createElement('div');
+                estimateRow.className = 'score-group-item';
+                const estimateLabel = document.createElement('span');
+                estimateLabel.className = 'score-group-label';
+                estimateLabel.textContent = uiLocale === 'en'
+                    ? 'JLPT practice estimate'
+                    : 'Ước tính luyện tập JLPT';
+                const estimateScore = document.createElement('span');
+                const estimateStatus = jlpt.passed === null
+                    ? ''
+                    : ` (${jlpt.passed ? (uiLocale === 'en' ? 'Pass' : 'Đạt') : (uiLocale === 'en' ? 'Below pass mark' : 'Chưa đạt điểm chuẩn')})`;
+                estimateScore.textContent = `${jlpt.total_score}/${jlpt.total_max}${estimateStatus}`;
+                estimateRow.append(estimateLabel, estimateScore);
+                scoreGroupNodes.push(estimateRow);
+
+                (jlpt.sections || []).forEach((section) => {
+                    const row = document.createElement('div');
+                    row.className = 'score-group-item';
+                    const label = document.createElement('span');
+                    label.className = 'score-group-label';
+                    label.textContent = uiLocale === 'en'
+                        ? (section.label_en || section.key)
+                        : (section.label_vi || section.key);
+                    const score = document.createElement('span');
+                    const status = jlpt.passed === null || section.passed === null
+                        ? ''
+                        : ` (${section.passed ? (uiLocale === 'en' ? 'Pass' : 'Đạt') : (uiLocale === 'en' ? 'Below minimum' : 'Chưa đạt mức tối thiểu')})`;
+                    score.textContent = `${section.score}/${section.max}${status}`;
+                    row.append(label, score);
+                    scoreGroupNodes.push(row);
+                });
+            }
 
             $('#score-by-group').replaceChildren(...scoreGroupNodes);
             const recommendationParts = [
