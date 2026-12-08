@@ -55,7 +55,8 @@ const {
   JLPT_READING_TYPES,
   READING_TIME_BUDGET,
   PASSAGE_LENGTH_TARGETS,
-  TYPE_TITLES
+  TYPE_TITLES,
+  scoreJlpt
 } = require('./jlpt_config');
 const { getExamConfig } = require('./jlpt_config');
 const { createClient } = require('@deepgram/sdk');
@@ -299,15 +300,14 @@ const examStartRateLimiter = rateLimit({
   legacyHeaders: false,
   keyGenerator: (req) => req.user?.userId || req.ip
 });
-// Strict rate limiting for answer verification (prevent brute-force)
-const verifyAnswerLimiter = rateLimit({
-    skip: () => IS_TEST_ENV,
-  windowMs: 1000, // 1 second
-  max: 5, // 5 requests per second
-  message: { error: 'Too many verification requests, slow down' },
+const guestAuthRateLimiter = rateLimit({
+  skip: () => IS_TEST_ENV,
+  windowMs: 60 * 60 * 1000,
+  max: Math.max(1, Number.parseInt(process.env.GUEST_AUTH_RATE_MAX || '5', 10)),
+  message: { error: 'GUEST_AUTH_RATE_LIMITED', message: 'Too many guest sessions. Please try again later.' },
   standardHeaders: true,
   legacyHeaders: false,
-  keyGenerator: (req) => req.user?.userId || req.ip
+  keyGenerator: (req) => req.ip
 });
 
 // Rate limiting for TTS endpoints (prevent cost runaway)
@@ -798,7 +798,7 @@ function rejectLegacyCodeExchange(_req, res) {
 app.post('/api/auth/exchange-code', rejectLegacyCodeExchange);
 app.post('/auth/exchange-code', rejectLegacyCodeExchange);
 
-app.post('/api/auth/guest', async (_req, res) => {
+app.post('/api/auth/guest', guestAuthRateLimiter, async (_req, res) => {
   try {
     if (!(await db.initDb())) {
       return res.status(503).json({ error: 'GUEST_AUTH_UNAVAILABLE', message: 'Guest access is temporarily unavailable.' });
@@ -1743,26 +1743,6 @@ async function saveQuestionsFromTest(testData) {
   }
 }
 
-// ============ Answer Hash Security Helper ============
-
-/**
- * Generate answer hash for quick grading verification
- * Uses SHA-256 with secret key to prevent reverse engineering
- * @param {string} questionId - Question ID
- * @param {number} answerIndex - Correct answer index (0-3)
- * @returns {string} - SHA-256 hash
- */
-function generateAnswerHash(questionId, answerIndex) {
-  const SECRET = process.env.ANSWER_HASH_SECRET || 'default-secret-change-me-in-production';
-
-  if (!process.env.ANSWER_HASH_SECRET) {
-    log('WARN', 'ANSWER_HASH_SECRET not set, using default (INSECURE for production)');
-  }
-
-  const hashInput = `${questionId}:${answerIndex}:${SECRET}`;
-  return crypto.createHash('sha256').update(hashInput).digest('hex');
-}
-
 function normalizeMondaiIdToken(mondaiId) {
   return String(mondaiId || 'm')
     .trim()
@@ -2055,18 +2035,39 @@ async function generateOneMondaiChunk({ chunkEntries, promptGroup, startMondaiIn
 
   const targetLanguage = (examSpec.language || 'ja-JP').split('-')[0].toUpperCase();
   const mondaiSchema = {
-    type: 'array',
-    items: {
-      type: 'object',
-      required: ['mondai_id', 'question', 'options', 'correctAnswer', 'explanation', 'level', 'type'],
-      properties: {
-        mondai_id: { type: 'string' },
-        question: { type: 'string' },
-        options: { type: 'array', items: { type: 'string' }, maxItems: 4, minItems: 4 },
-        correctAnswer: { type: 'integer', minimum: 0, maximum: 3 },
-        explanation: { type: 'string' },
-        level: { type: 'string' },
-        type: { type: 'string' },
+    type: 'object',
+    required: ['mondai'],
+    properties: {
+      mondai: {
+        type: 'array',
+        items: {
+          type: 'object',
+          required: ['mondai_id', 'title_vi', 'instructions_vi', 'items'],
+          properties: {
+            mondai_id: { type: 'string' },
+            title_vi: { type: 'string' },
+            instructions_vi: { type: 'string' },
+            passage: { type: 'object' },
+            media: { type: 'object' },
+            items: {
+              type: 'array',
+              minItems: 1,
+              items: {
+                type: 'object',
+                required: ['type', 'prompt', 'choices', 'answer_index', 'explain_brief', 'tags'],
+                properties: {
+                  id: { type: 'string' },
+                  type: { type: 'string' },
+                  prompt: { type: 'string' },
+                  choices: { type: 'array', items: { type: 'string' }, minItems: 4, maxItems: 4 },
+                  answer_index: { type: 'integer', minimum: 0, maximum: 3 },
+                  explain_brief: { type: 'string' },
+                  tags: { type: 'array', items: { type: 'string' } },
+                },
+              },
+            },
+          },
+        },
       },
     },
   };
@@ -4203,32 +4204,6 @@ function getFeedbackLanguageName(uiLocale) {
   return uiLocale === 'en' ? 'English' : 'Vietnamese';
 }
 
-// Answer Verification Endpoint (for client-side quick grading)
-app.post('/api/verify-answer', authMiddleware, verifyAnswerLimiter, (req, res) => {
-  try {
-    const { questionId, answerIndex } = req.body;
-
-    // Validate input
-    if (!questionId || typeof answerIndex !== 'number') {
-      return res.status(400).json({ error: 'Invalid request: questionId and answerIndex required' });
-    }
-
-    if (answerIndex < 0 || answerIndex > 3) {
-      return res.status(400).json({ error: 'Invalid answer index: must be 0-3' });
-    }
-
-    // Generate hash for the provided answer
-    const hash = generateAnswerHash(questionId, answerIndex);
-
-    res.json({ hash });
-
-  } catch (err) {
-    console.error('Verify answer error:', err);
-    res.status(500).json({ error: 'Server error' });
-  }
-});
-
-
 app.post('/api/grade-test', authMiddleware, async (req, res) => {
   try {
     const { test, answers, instanceKey } = req.body;
@@ -4311,6 +4286,7 @@ app.post('/api/grade-test', authMiddleware, async (req, res) => {
                 tags: item.tags || [],
                 explain_brief: item.explain_brief || '',
                 passage: mondai.passage || '',
+                type: item.type || mondai.primary_type || null,
                 group_id: hashToGroupId[row.hash] || null
               };
             }
@@ -4354,7 +4330,9 @@ app.post('/api/grade-test', authMiddleware, async (req, res) => {
           correct_index: question.correct_index,
           prompt: question.prompt,
           choices: question.choices,
-          tags: question.tags
+          tags: question.tags,
+          type: question.type,
+          group_id: question.group_id
         };
         if (explainBrief) {
           questionResult.key_point = { [uiLocale]: explainBrief };
@@ -4521,12 +4499,20 @@ app.post('/api/grade-test', authMiddleware, async (req, res) => {
         console.error('Failed to save learning profile:', profileSaveErr);
       }
 
+      const jlpt = scoreJlpt({
+        examId: examMeta.exam_id,
+        level: examMeta.level,
+        mode: examMeta.mode,
+        items: byQuestion
+      });
+
       const result = {
         score_summary: {
           total_score: correctCount,
           max_score: totalCount,
           percentage: totalCount ? Math.round(correctCount / totalCount * 100) : 0,
           score_by_group: scoreByGroup,
+          ...(jlpt ? { jlpt } : {}),
           weak_tags: uniqueStrings([
             ...weakTags,
             ...ensureArray(analysisSummary.weak_tags)
@@ -4600,7 +4586,7 @@ app.post('/api/grade-test', authMiddleware, async (req, res) => {
     if (isTemporaryUnavailableError(err)) {
       return res.status(503).json(getTemporaryUnavailablePayload(err));
     }
-    return res.status(500).json({ error: 'Failed to grade test: ' + err.message });
+    return res.status(500).json({ error: 'GRADE_FAILED', message: 'Unable to grade this test.' });
   }
 });
 
@@ -4622,7 +4608,7 @@ app.post('/api/prepare-tts-text', authMiddleware, async (req, res) => {
     if (isTemporaryUnavailableError(err)) {
       return res.status(503).json(getTemporaryUnavailablePayload(err));
     }
-    return res.status(500).json({ error: 'Failed to prepare TTS text: ' + err.message });
+    return res.status(500).json({ error: 'TTS_PREPARE_FAILED', message: 'Unable to prepare TTS text.' });
   }
 });
 
@@ -6219,15 +6205,19 @@ function buildTtsTextPrompt(text, language) {
 }
 
 function getAdminSecretFromRequest(req) {
-  // Vercel cron requests are trusted: Vercel adds the x-vercel-cron header
-  if (req.headers['x-vercel-cron']) return process.env.WARMUP_SECRET || '';
-  return req.headers['x-warmup-secret'];
+  const direct = req.headers['x-warmup-secret'];
+  if (direct) return String(direct);
+  const match = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization || ''));
+  return match ? match[1].trim() : '';
 }
 
 function isAuthorizedAdminRequest(req) {
   const expectedSecret = process.env.WARMUP_SECRET;
   const secret = getAdminSecretFromRequest(req);
-  return Boolean(expectedSecret && secret && secret === expectedSecret);
+  if (!expectedSecret || !secret) return false;
+  const provided = Buffer.from(String(secret));
+  const expected = Buffer.from(String(expectedSecret));
+  return provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
 }
 
 function getLlmConfigSnapshot() {
@@ -6582,10 +6572,7 @@ app.get(['/api/admin/warmup', '/api/admin/warmup/:levelParam/:modeParam'], async
   const startTime = Date.now();
 
   // Authenticate via secret
-  const secret = getAdminSecretFromRequest(req);
-  const expectedSecret = process.env.WARMUP_SECRET;
-
-  if (!expectedSecret || secret !== expectedSecret) {
+  if (!isAuthorizedAdminRequest(req)) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
 
@@ -6678,9 +6665,7 @@ app.get(['/api/admin/warmup', '/api/admin/warmup/:levelParam/:modeParam'], async
  * Auth: x-warmup-secret header or Vercel cron (x-vercel-cron header).
  */
 app.get(['/api/admin/daily-bank', '/api/admin/daily-bank/:levelParam/:modeParam'], async (req, res) => {
-  const secret = getAdminSecretFromRequest(req);
-  const expectedSecret = process.env.WARMUP_SECRET;
-  if (!expectedSecret || secret !== expectedSecret) {
+  if (!isAuthorizedAdminRequest(req)) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
 
@@ -6736,9 +6721,7 @@ app.post('/api/admin/warm-pool', async (req, res) => {
   const startTime = Date.now();
 
   // Authenticate via secret header
-  const secret = getAdminSecretFromRequest(req);
-  const expectedSecret = process.env.WARMUP_SECRET;
-  if (!expectedSecret || secret !== expectedSecret) {
+  if (!isAuthorizedAdminRequest(req)) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
 
@@ -6887,9 +6870,7 @@ app.post('/api/admin/warm-pool', async (req, res) => {
  * Params/Body: batch_size?, max_batches?, max_items_per_request?, max_chars_per_request?
  */
 async function handleEmbeddingBackfillRequest(req, res) {
-  const secret = getAdminSecretFromRequest(req);
-  const expectedSecret = process.env.WARMUP_SECRET;
-  if (!expectedSecret || secret !== expectedSecret) {
+  if (!isAuthorizedAdminRequest(req)) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
 
@@ -6974,9 +6955,7 @@ app.post('/api/admin/embeddings/backfill', handleEmbeddingBackfillRequest);
  * Body: { keepDays?: number } (default 30)
  */
 app.post('/api/admin/cleanup', async (req, res) => {
-  const secret = getAdminSecretFromRequest(req);
-  const expectedSecret = process.env.WARMUP_SECRET;
-  if (!expectedSecret || secret !== expectedSecret) {
+  if (!isAuthorizedAdminRequest(req)) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
 
@@ -7707,7 +7686,7 @@ app.post('/api/exam/start', authMiddleware, examStartRateLimiter, examStartGate,
     if (isTemporaryUnavailableError(err)) {
       return res.status(503).json(getTemporaryUnavailablePayload(err));
     }
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'EXAM_START_FAILED', message: 'Unable to start this exam.' });
   }
 });
 
@@ -7728,7 +7707,7 @@ app.post('/api/exam/abandon', authMiddleware, async (req, res) => {
     res.json({ success: true, abandoned: result.rowCount || 0 });
   } catch (err) {
     console.error('Abandon exam error:', err);
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: 'EXAM_ABANDON_FAILED', message: 'Unable to abandon this exam.' });
   }
 });
 // POST /api/exam/chunk
@@ -7769,7 +7748,7 @@ app.post('/api/exam/chunk', authMiddleware, async (req, res) => {
     if (isTemporaryUnavailableError(err)) {
       return res.status(503).json(getTemporaryUnavailablePayload(err));
     }
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: 'EXAM_CHUNK_FAILED', message: 'Unable to load this exam section.' });
   }
 });
 
@@ -7805,7 +7784,6 @@ app.post('/api/exam/quickgrade', authMiddleware, async (req, res) => {
     // This assumes we didn't store answer_keys in cache yet.
     // Iterating all answers provided by user
 
-    const results = {};
     let correctCount = 0;
     let totalCount = 0;
 
@@ -7827,33 +7805,45 @@ app.post('/api/exam/quickgrade', authMiddleware, async (req, res) => {
     // Query DB for all contents (might be heavy for full exam, but efficient with hash IN (...))
     // Limit to 100 items?
     const contentRes = await db.query(
-      'SELECT content FROM mondai_bank WHERE hash = ANY($1)',
+      'SELECT hash, content FROM mondai_bank WHERE hash = ANY($1)',
       [allHashes]
     );
 
-    // Build efficient map: QuestionID -> CorrectAnswer
+    const byQuestion = {};
+    const scoringItems = [];
+    const hashToGroup = {};
+    blueprint.groups.forEach((group) => {
+      (group.mondai_slots || []).forEach((slot) => {
+        if (slot?.mondai_hash) hashToGroup[slot.mondai_hash] = group.group_id;
+      });
+    });
     const answerMap = {};
-    contentRes.rows.forEach(row => {
-      const m = parseJsonb(row.content);
-      canonicalizeMondaiQuestionIds(m, { mondaiId: m?.mondai_id });
-      if (m.items) {
-        m.items.forEach(item => {
-          if (item.id && item.answer_index !== undefined) {
-            answerMap[item.id] = item.answer_index;
-          }
-        });
-      }
+    contentRes.rows.forEach((row) => {
+      const mondai = parseJsonb(row.content);
+      canonicalizeMondaiQuestionIds(mondai, { mondaiId: mondai?.mondai_id });
+      if (!Array.isArray(mondai.items)) return;
+      mondai.items.forEach((item) => {
+        if (!item.id || item.answer_index === undefined) return;
+        answerMap[item.id] = {
+          correct: item.answer_index,
+          type: item.type || mondai.primary_type || null,
+          group_id: hashToGroup[row.hash] || null
+        };
+      });
     });
 
-    const byQuestion = {};
-
-    for (const qId of Object.keys(answerMap)) {
-      const correct = answerMap[qId];
+    for (const [qId, question] of Object.entries(answerMap)) {
+      const correct = question.correct;
       const userAns = Object.prototype.hasOwnProperty.call(answers || {}, qId) ? answers[qId] : null;
       const isCorrect = (userAns === correct);
       const isUnanswered = userAns === null || userAns === undefined;
       if (isCorrect) correctCount++;
       totalCount++;
+      scoringItems.push({
+        is_correct: isCorrect,
+        type: question.type,
+        group_id: question.group_id
+      });
       // Return full info for UI highlighting
       byQuestion[qId] = {
         is_correct: isCorrect,
@@ -7864,8 +7854,23 @@ app.post('/api/exam/quickgrade', authMiddleware, async (req, res) => {
       };
     }
 
+    const jlpt = scoreJlpt({
+      examId: blueprint?.meta?.exam_id,
+      level: blueprint?.meta?.level,
+      mode: blueprint?.meta?.mode,
+      items: scoringItems
+    });
+    const scoreSummary = {
+      correct: correctCount,
+      total: totalCount,
+      total_score: correctCount,
+      max_score: totalCount,
+      percentage: totalCount ? Math.round(correctCount / totalCount * 100) : 0,
+      ...(jlpt ? { jlpt } : {})
+    };
+
     // Update attempts (fallback for missing UNIQUE constraint)
-    const summaryJson = JSON.stringify({ correct: correctCount, total: totalCount });
+    const summaryJson = JSON.stringify(scoreSummary);
     const updateRes = await db.query(`
       UPDATE attempts 
       SET status='submitted', summary=$3, submitted_at=NOW()
@@ -7884,19 +7889,13 @@ app.post('/api/exam/quickgrade', authMiddleware, async (req, res) => {
     }
 
     res.json({
-      score_summary: {
-        correct: correctCount,
-        total: totalCount,
-        total_score: correctCount,
-        max_score: totalCount,
-        percentage: totalCount ? Math.round(correctCount / totalCount * 100) : 0
-      },
+      score_summary: scoreSummary,
       by_question: byQuestion
     });
 
   } catch (err) {
     console.error('Quickgrade V2 error:', err);
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: 'QUICKGRADE_FAILED', message: 'Unable to grade this exam.' });
   }
 });
 
@@ -7970,7 +7969,7 @@ app.post('/api/exam/prefetch-tts', authMiddleware, async (req, res) => {
 
   } catch (err) {
     console.error('Prefetch error:', err);
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: 'TTS_PREFETCH_FAILED', message: 'Unable to prefetch audio.' });
   }
 });
 

@@ -3652,7 +3652,8 @@
                 mode: State.currentMode,
                 score: feedback.score_summary?.total_score ?? feedback.summary?.score_total,
                 maxScore: feedback.score_summary?.max_score ?? feedback.summary?.score_max,
-                weakTags: feedback.score_summary?.weak_tags ?? feedback.summary?.weak_tags
+                weakTags: feedback.score_summary?.weak_tags ?? feedback.summary?.weak_tags,
+                jlpt: feedback.score_summary?.jlpt ?? null
             });
 
             // Add mistakes to mistake book (with optimized context)
@@ -3914,6 +3915,41 @@
                     row.append(labelSpan, scoreSpan);
                     return row;
                 });
+
+            const jlpt = scoreSummary.jlpt;
+            if (jlpt?.is_practice_estimate) {
+                const estimateRow = document.createElement('div');
+                estimateRow.className = 'score-group-item';
+                const estimateLabel = document.createElement('span');
+                estimateLabel.className = 'score-group-label';
+                estimateLabel.textContent = uiLocale === 'en'
+                    ? 'JLPT practice estimate'
+                    : 'Ước tính luyện tập JLPT';
+                const estimateScore = document.createElement('span');
+                const estimateStatus = jlpt.passed === null
+                    ? ''
+                    : ` (${jlpt.passed ? (uiLocale === 'en' ? 'Pass' : 'Đạt') : (uiLocale === 'en' ? 'Below pass mark' : 'Chưa đạt điểm chuẩn')})`;
+                estimateScore.textContent = `${jlpt.total_score}/${jlpt.total_max}${estimateStatus}`;
+                estimateRow.append(estimateLabel, estimateScore);
+                scoreGroupNodes.push(estimateRow);
+
+                (jlpt.sections || []).forEach((section) => {
+                    const row = document.createElement('div');
+                    row.className = 'score-group-item';
+                    const label = document.createElement('span');
+                    label.className = 'score-group-label';
+                    label.textContent = uiLocale === 'en'
+                        ? (section.label_en || section.key)
+                        : (section.label_vi || section.key);
+                    const score = document.createElement('span');
+                    const status = jlpt.passed === null || section.passed === null
+                        ? ''
+                        : ` (${section.passed ? (uiLocale === 'en' ? 'Pass' : 'Đạt') : (uiLocale === 'en' ? 'Below minimum' : 'Chưa đạt mức tối thiểu')})`;
+                    score.textContent = `${section.score}/${section.max}${status}`;
+                    row.append(label, score);
+                    scoreGroupNodes.push(row);
+                });
+            }
 
             $('#score-by-group').replaceChildren(...scoreGroupNodes);
             const recommendationParts = [

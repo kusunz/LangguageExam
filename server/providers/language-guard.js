@@ -50,7 +50,7 @@ RULES:
 2. Response schema: { "pass": boolean, "issues": [ { "field": string, "message": string, "severity": "error"|"warning" } ], "summary": string }
 3. Check target language: all visible text (questions, options, explanations) must be in the declared target language. Mixed languages = error.
 4. Check JSON schema: all required fields present, correct types, no extra unknown fields.
-5. Check mondai format: each question must have question, options (array of 4), correctAnswer (0-3), explanation, level, type.
+5. Check mondai format: each mondai must have mondai_id, title_vi, instructions_vi and items; each item must have type, prompt, choices (array of 4), answer_index (0-3), explain_brief (Vietnamese), tags.
 6. Check for hallucination: no invented kanji/hanzi/vi words not in the level scope.
 7. severity "error" means the field must be fixed before use. "warning" means minor issue.
 8. If pass is true, issues must be empty.
@@ -69,7 +69,7 @@ RULES:
 3. Do NOT regenerate questions that passed verification.
 4. Fix language: rewrite flagged text into the target language (JA / ZH / VI) without changing meaning or difficulty.
 5. Fix schema: add missing required fields, correct types, remove unknown fields.
-6. Fix mondai format: ensure question, options[4], correctAnswer(0-3), explanation, level, type are all present and valid.
+6. Fix mondai format: ensure mondai_id, title_vi, instructions_vi and items exist; each item needs type, prompt, choices[4], answer_index(0-3), explain_brief (Vietnamese), tags.
 7. Maintain the same structure and array length as the original output.
 8. Output must be complete, valid JSON matching the original schema.`;
 

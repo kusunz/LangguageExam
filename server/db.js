@@ -22,7 +22,7 @@ try {
     const pg = require('pg');
     pool = new pg.Pool({
       connectionString: process.env.DATABASE_URL,
-      ssl: process.env.DB_SSL === 'false' ? undefined : { rejectUnauthorized: false },
+      ssl: process.env.DB_SSL === 'false' ? undefined : { rejectUnauthorized: true },
       connectionTimeoutMillis: 30000,
       idleTimeoutMillis: 30000,
       max: Number.parseInt(process.env.DB_POOL_MAX || '10', 10)
